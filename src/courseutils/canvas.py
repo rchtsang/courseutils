@@ -71,13 +71,6 @@ class CanvasManager:
 
         assert students, "canvas returned no students!"
 
-        # drop students not found
-        self.db_conn.execute(f"""
-            UPDATE students
-            SET status = 'dropped'
-            WHERE canvas_id NOT IN ({', '.join('?' * len(students))})
-        """, tuple(students.keys()))
-
         # prevent pulling students from invalid sections
         lec_sections = [
             Section(**dict(row)) for row in self.db_conn.execute(
@@ -100,6 +93,7 @@ class CanvasManager:
             canvas_sections[sec.id] = sec
 
         student_data = {}
+        missing_fields = []
         for u in students.values():
             if all([
                 e['course_section_id'] not in db_sections \
@@ -108,19 +102,35 @@ class CanvasManager:
                 # skip students in invalid sections
                 continue
 
-            status = "enrolled"
-            if u.enrollments[0]['type'] == 'ObserverEnrollment':
-                status = "audit"
+            sid = getattr(u, 'sis_user_id', None)
+            email = getattr(u, 'email', None)
+            if not sid or not email:
+                missing_fields.append(
+                    f"{u.name} (canvas id {u.id}): "
+                    f"sis_user_id={sid!r}, email={email!r}"
+                )
+                continue
+
+            # auditors only have observer enrollments in this course
+            status = "audit"
+            if any(e['type'] == 'StudentEnrollment' for e in u.enrollments):
+                status = "enrolled"
 
             student_data[u.id] = dict(
                 canvas_id=str(u.id),
                 sortable_name=str(u.sortable_name),
                 name=str(u.name),
-                sid=str(u.sis_user_id),
-                email=str(u.email),
+                sid=str(sid),
+                email=str(email),
                 status=status,
                 section_id=None,
                 lab_section_id=None,
+            )
+
+        if missing_fields:
+            raise ValueError(
+                "canvas users missing SIS id or email "
+                "(check token permissions):\n" + "\n".join(missing_fields)
             )
 
         for sec in canvas_sections.values():
@@ -129,10 +139,18 @@ class CanvasManager:
             section_name = m.group('sec')
             key = "lab_section_id" if "L" in section_name else "section_id"
 
-            for student in sec.students:
-                student_data[student['id']][key] = sec.id
+            for student in (getattr(sec, 'students', None) or []):
+                if student['id'] in student_data:
+                    student_data[student['id']][key] = sec.id
 
         # assert student_data.keys() == students.keys(), "values to insert != students"
+
+        # drop students not found
+        self.db_conn.execute(f"""
+            UPDATE students
+            SET status = 'dropped'
+            WHERE canvas_id NOT IN ({', '.join('?' * len(students))})
+        """, tuple(students.keys()))
 
         update_table('students', self.db_conn, list(student_data.values()), ['canvas_id'])
 
@@ -140,27 +158,45 @@ class CanvasManager:
     def upload_grades(
         self,
         assignment_id: str,
+        include_comments: bool = True,
+        timeout: float = 600,
     ) -> canvasapi.progress.Progress:
         """
         Uploads grades from database to canvas
 
-        :param      assignment_id:  the assignment id
-        :type       assignment_id:  str
+        Excused grades are uploaded as excused. Grades with no score (e.g.
+        ungraded submissions) are skipped so existing Canvas grades are not
+        cleared.
+
+        :param      assignment_id:      the assignment id
+        :type       assignment_id:      str
+        :param      include_comments:   also post grade comments; Canvas adds
+                                        a new comment on every upload
+        :type       include_comments:   bool
+        :param      timeout:            seconds to wait for Canvas to finish
+        :type       timeout:            float
         :returns:   a progress object
         :rtype:     canvasapi.progress.Progress
         """
 
         grades_cmd = """
-            SELECT s.canvas_id, g.score, g.comments
+            SELECT s.canvas_id, g.score, g.comments, g.excused
             FROM students s
             JOIN grades g
             ON s.sid = g.sid
             WHERE g.assignment_id = ?
         """
-        grade_data = {
-            r['canvas_id']: { 'posted_grade': r['score'], 'text_comment': r['comments'] } \
-            for r in self.db_conn.execute(grades_cmd, (assignment_id,)).fetchall()
-        }
+        grade_data = {}
+        for r in self.db_conn.execute(grades_cmd, (assignment_id,)).fetchall():
+            if r['excused']:
+                data = { 'excuse': True }
+            elif r['score'] is None:
+                continue
+            else:
+                data = { 'posted_grade': r['score'] }
+            if include_comments and r['comments']:
+                data['text_comment'] = r['comments']
+            grade_data[r['canvas_id']] = data
 
         canvas_cmd = "SELECT canvas_id FROM assignments WHERE id = ?"
         assert (res := self.db_conn.execute(canvas_cmd, (assignment_id,)).fetchone()), \
@@ -170,7 +206,21 @@ class CanvasManager:
         assignment = self.course.get_assignment(canvas_id)
 
         progress = assignment.submissions_bulk_update(grade_data=grade_data)
-        while not progress.completion:
+        deadline = time.monotonic() + timeout
+        while True:
+            state = getattr(progress, 'workflow_state', None)
+            if state == 'completed':
+                break
+            if state == 'failed':
+                raise RuntimeError(
+                    f"canvas grade upload failed for {assignment_id}: "
+                    f"{getattr(progress, 'message', '')}"
+                )
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"canvas grade upload for {assignment_id} did not finish "
+                    f"within {timeout} seconds (last state: {state})"
+                )
             print(str(progress))
             time.sleep(1)
             progress = progress.query()

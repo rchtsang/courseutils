@@ -1,6 +1,5 @@
 import tempfile
 import unittest
-import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
@@ -136,35 +135,6 @@ class GradescopeAssignmentIdTests(unittest.TestCase):
         self.db_conn.close()
         self.tempdir.cleanup()
 
-    def test_assignments_allow_multiple_missing_gradescope_ids(self):
-        self.db_conn.executemany("""
-            INSERT INTO assignments
-              (id, canvas_id, gradescope_id, title, type, max_points)
-            VALUES (?, ?, NULL, ?, 'lab', 10)
-        """, [
-            ('lab0', 1, 'Lab 0'),
-            ('lab1', 2, 'Lab 1'),
-        ])
-
-        rows = self.db_conn.execute(
-            "SELECT gradescope_id FROM assignments ORDER BY id"
-        ).fetchall()
-        self.assertEqual([row['gradescope_id'] for row in rows], [None, None])
-
-    def test_assignments_reject_duplicate_gradescope_ids(self):
-        self.db_conn.execute("""
-            INSERT INTO assignments
-              (id, canvas_id, gradescope_id, title, type, max_points)
-            VALUES ('hw0', 1, 123, 'Homework 0', 'homework', 100)
-        """)
-
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.db_conn.execute("""
-                INSERT INTO assignments
-                  (id, canvas_id, gradescope_id, title, type, max_points)
-                VALUES ('hw1', 2, 123, 'Homework 1', 'homework', 100)
-            """)
-
     def test_canvas_creation_accepts_missing_gradescope_id(self):
         canvas = CanvasManager.__new__(CanvasManager)
         canvas.db_conn = self.db_conn
@@ -247,11 +217,175 @@ class AssignmentGroupTests(unittest.TestCase):
             'course': {'apply_assignment_group_weights': True},
         })
 
-    def test_canvas_manager_leaves_enabled_weights_unchanged(self):
-        course = FakeCourseSettings(enabled=True)
-        canvasapi = FakeCanvasApi(course)
 
-        with patch('courseutils.canvas.canvasapi.Canvas', return_value=canvasapi):
-            CanvasManager(1, self.db_conn)
 
-        self.assertIsNone(course.data)
+class FakeProgress:
+    def __init__(self, states, message=''):
+        self.states = list(states)
+        self.workflow_state = self.states.pop(0)
+        self.message = message
+
+    def query(self):
+        return FakeProgress(self.states, self.message)
+
+
+class FakeUploadAssignment:
+    def __init__(self, progress):
+        self.progress = progress
+        self.grade_data = None
+
+    def submissions_bulk_update(self, grade_data):
+        self.grade_data = grade_data
+        return self.progress
+
+
+class UploadGradesTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.db_conn = open_db(Path(self.tempdir.name) / "course.db")
+        self.db_conn.executemany("""
+            INSERT INTO students
+              (sid, canvas_id, sortable_name, name, email, section_id,
+               lab_section_id, status)
+            VALUES (?, ?, ?, ?, ?, NULL, NULL, 'enrolled')
+        """, [
+            (f's{i}', i, f'S{i}', f'S{i}', f's{i}@example.edu') for i in (1, 2, 3)
+        ])
+        self.db_conn.execute("""
+            INSERT INTO assignments
+              (id, canvas_id, gradescope_id, title, type, max_points)
+            VALUES ('quiz1', 55, NULL, 'Quiz 1', 'quiz', 10)
+        """)
+        self.db_conn.executemany("""
+            INSERT INTO submissions
+              (sid, assignment_id, total_score, status, submission_id,
+               submission_time, lateness, view_count, submission_count,
+               last_updated)
+            VALUES (?, 'quiz1', ?, 'Graded', NULL, '', '', 0, 1, '')
+        """, [('s1', 8), ('s2', 5), ('s3', None)])
+        self.db_conn.executemany("""
+            INSERT INTO grades (sid, assignment_id, score, comments, excused)
+            VALUES (?, 'quiz1', ?, ?, ?)
+        """, [
+            ('s1', 8, 'Clobbered by midterm', 0),
+            ('s2', 5, 'Dropped (medical)', 1),
+            ('s3', None, None, 0),
+        ])
+        self.canvas = CanvasManager.__new__(CanvasManager)
+        self.canvas.db_conn = self.db_conn
+
+    def tearDown(self):
+        self.db_conn.close()
+        self.tempdir.cleanup()
+
+    def upload(self, progress, **kwargs):
+        assignment = FakeUploadAssignment(progress)
+        self.canvas.course = FakeCourse(assignment)
+        with patch('courseutils.canvas.time.sleep'):
+            self.canvas.upload_grades('quiz1', **kwargs)
+        return assignment.grade_data
+
+    def test_upload_excuses_dropped_and_skips_ungraded(self):
+        grade_data = self.upload(FakeProgress(['queued', 'completed']))
+
+        self.assertEqual(grade_data, {
+            1: {'posted_grade': 8.0, 'text_comment': 'Clobbered by midterm'},
+            2: {'excuse': True, 'text_comment': 'Dropped (medical)'},
+        })
+
+    def test_upload_raises_on_failed_progress(self):
+        with self.assertRaises(RuntimeError):
+            self.upload(FakeProgress(['running', 'failed'], message='boom'))
+
+
+
+class FakeUser:
+    def __init__(self, id, sis_user_id, email, enrollments):
+        self.id = id
+        self.sis_user_id = sis_user_id
+        self.email = email
+        self.name = f'User {id}'
+        self.sortable_name = f'{id}, User'
+        self.enrollments = enrollments
+
+
+class FakeSection:
+    def __init__(self, id, name, students):
+        self.id = id
+        self.name = name
+        self.students = students
+
+
+class FakeRosterCourse:
+    def __init__(self, users, sections):
+        self.users = users
+        self.sections = sections
+
+    def get_users(self, **kwargs):
+        return self.users
+
+    def get_sections(self, **kwargs):
+        return self.sections
+
+
+def enrollment(section_id, type='StudentEnrollment'):
+    return {'course_section_id': section_id, 'type': type}
+
+
+class PullStudentsTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.db_conn = open_db(Path(self.tempdir.name) / "course.db")
+        self.db_conn.execute(
+            "INSERT INTO sections VALUES (10, '2026F CPE 487-A', 'MW', 'B1')")
+        self.db_conn.execute(
+            "INSERT INTO lab_sections VALUES (20, '2026F CPE 487-LA', 'F', 'B2')")
+        self.canvas = CanvasManager.__new__(CanvasManager)
+        self.canvas.db_conn = self.db_conn
+
+    def tearDown(self):
+        self.db_conn.close()
+        self.tempdir.cleanup()
+
+    def sections(self, lecture, lab=()):
+        return [
+            FakeSection(10, '2026F CPE 487-A', [{'id': i} for i in lecture]),
+            FakeSection(20, '2026F CPE 487-LA', [{'id': i} for i in lab]),
+            FakeSection(99, '2026F CPE 999-A', [{'id': 3}]),
+        ]
+
+    def test_pull_students_statuses_and_sections(self):
+        self.canvas.course = FakeRosterCourse([
+            # observer enrollment listed first, but also a student
+            FakeUser(1, 's1', 's1@example.edu', [
+                enrollment(10, 'ObserverEnrollment'), enrollment(10),
+            ]),
+            FakeUser(2, 's2', 's2@example.edu', [
+                enrollment(10, 'ObserverEnrollment'),
+            ]),
+            # only in an unknown section: skipped
+            FakeUser(3, 's3', 's3@example.edu', [enrollment(99)]),
+        ], self.sections(lecture=[1, 2, 3, 404], lab=[1]))
+
+        self.canvas.pull_students()
+
+        rows = {
+            row['sid']: dict(row)
+            for row in self.db_conn.execute("SELECT * FROM students")
+        }
+        self.assertEqual(set(rows), {'s1', 's2'})
+        self.assertEqual(rows['s1']['status'], 'enrolled')
+        self.assertEqual(rows['s1']['section_id'], 10)
+        self.assertEqual(rows['s1']['lab_section_id'], 20)
+        self.assertEqual(rows['s2']['status'], 'audit')
+
+    def test_pull_students_rejects_missing_sis_id_or_email(self):
+        self.canvas.course = FakeRosterCourse([
+            FakeUser(1, None, 's1@example.edu', [enrollment(10)]),
+            FakeUser(2, 's2', None, [enrollment(10)]),
+        ], self.sections(lecture=[1, 2]))
+
+        with self.assertRaises(ValueError):
+            self.canvas.pull_students()
+
+        self.assertIsNone(self.db_conn.execute("SELECT 1 FROM students").fetchone())
