@@ -1,0 +1,11 @@
+[assignments]
+hw0 = { type = "homework", title = "Homework 0", max_points = 100.0, deadline = 2026-09-23 23:59:59, late = 2026-10-07 23:59:59 }
+# hw1 = { type = "homework", title = "Homework 1", max_points = 100.0, deadline = 2026-10-07 23:59:59, late = 2026-10-21 23:59:59, gradescope_id = 123456 }
+
+[grade-weights]
+# Weights are fractions; the initializer converts them to Canvas percentages.
+homework = 0.2
+lab = 0.2
+exam = 0.4
+quiz = 0.1
+participation = 0.1
