@@ -8,7 +8,22 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
-    "canvasapi>=3.4.0",
+    "canvasapi>=3.6.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[tool.uv]
+# Security floors for transitive dependencies (via canvasapi -> requests):
+# - certifi 2026.10.19+: drops the compromised eMudhra emSign roots
+#   (unaffected emSign roots restored)
+# - urllib3 2.7.0+: CVE-2026-44432 / CVE-2026-9375 (brotli decompression)
+constraint-dependencies = [
+    "certifi>=2026.10.19",
+    "urllib3>=2.7.0",
 ]
 
 [build-system]
