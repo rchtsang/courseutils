@@ -262,8 +262,8 @@ class CourseManager:
 
             self.db_conn.execute("DELETE FROM grades")
             self.db_conn.executemany("""
-                INSERT INTO grades (sid, assignment_id, score, comments)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO grades (sid, assignment_id, score, comments, excused)
+                VALUES (?, ?, ?, ?, ?)
             """, grades)
         except Exception:
             self.db_conn.execute("ROLLBACK TO SAVEPOINT build_grades")

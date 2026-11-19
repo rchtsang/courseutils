@@ -1,5 +1,5 @@
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 1;
+-- user_version is managed by courseutils.db.open_db (see db.MIGRATIONS)
 
 -- canvas course sections
 CREATE TABLE IF NOT EXISTS sections (
@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS grades (
   assignment_id TEXT NOT NULL,
   score REAL,
   comments TEXT,
+  excused INTEGER NOT NULL DEFAULT 0 CHECK (excused IN (0, 1)),
 
   PRIMARY KEY (sid, assignment_id),
 

@@ -1,15 +1,60 @@
 import sqlite3 as sql
 from datetime import timedelta
-from typing import Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 
 DB_SCHEMA_PATH = Path(__file__).parent / "schema.sql"
+
+# Current schema version. ``schema.sql`` always describes this version.
+SCHEMA_VERSION = 2
+
+def _columns(db_conn: sql.Connection, table: str) -> set[str]:
+    return {row[1] for row in db_conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _migrate_v2(db_conn: sql.Connection):
+    """Add ``grades.excused``."""
+    # Idempotent: older courseutils versions reset user_version to 1 when
+    # they open a database, so a migrated database may be seen again.
+    if 'excused' not in _columns(db_conn, 'grades'):
+        db_conn.execute(
+            "ALTER TABLE grades ADD COLUMN excused INTEGER NOT NULL DEFAULT 0"
+            " CHECK (excused IN (0, 1))"
+        )
+
+
+# Idempotent functions upgrading an existing database *to* each version.
+# Databases created before migrations existed are at version 1.
+MIGRATIONS: dict[int, Callable[[sql.Connection], None]] = {
+    2: _migrate_v2,
+}
+
+
+def _migrate(db_conn: sql.Connection):
+    """Apply pending migrations to an existing database in one transaction."""
+    version = db_conn.execute("PRAGMA user_version").fetchone()[0]
+    if version >= SCHEMA_VERSION:
+        return
+    if version < 1:
+        raise RuntimeError(
+            f"database has unknown schema version {version}; cannot migrate")
+    db_conn.execute("BEGIN")
+    try:
+        for target in range(version + 1, SCHEMA_VERSION + 1):
+            MIGRATIONS[target](db_conn)
+        db_conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    except Exception:
+        db_conn.execute("ROLLBACK")
+        raise
+    db_conn.execute("COMMIT")
+
 
 def open_db(path: Path|str) -> sql.Connection:
     """
     Open a database connection.
 
-    Creates a new database at path if necessary.
+    Creates a new database at path if necessary, and migrates an existing
+    database to the current schema version.
 
     :param      path:       path to the sqlite database file
     :returns:   sqlite3.Connection
@@ -22,7 +67,15 @@ def open_db(path: Path|str) -> sql.Connection:
 
     db_conn = sql.connect(path)
     db_conn.row_factory = sql.Row
+
+    existing = db_conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grades'"
+    ).fetchone()
+    if existing:
+        _migrate(db_conn)
     db_conn.executescript(schema)
+    if not existing:
+        db_conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     return db_conn
 

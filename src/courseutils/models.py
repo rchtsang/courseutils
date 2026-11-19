@@ -53,6 +53,7 @@ class Grade(NamedTuple):
     assignment_id: str
     score: float | None
     comments: str | None
+    excused: int = 0
 
 
 class GradeOperation(NamedTuple):
