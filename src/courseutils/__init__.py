@@ -1,6 +1,7 @@
 import json
 from collections import defaultdict
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Iterable, Mapping, TypeVar
 
 from . import db
@@ -106,6 +107,9 @@ class CourseManager:
             raise ValueError("policy belongs to a different course manager")
         if len({policy.id for policy in policies}) != len(policies):
             raise ValueError("policy IDs must be unique")
+        # grade_operations enforces UNIQUE (sid, assignment_id, priority)
+        if len({policy.priority for policy in policies}) != len(policies):
+            raise ValueError("policy priorities must be unique")
         self._policies = sorted(policies, key=lambda policy: policy.priority)
 
     def add_operation(
@@ -151,6 +155,14 @@ class CourseManager:
         Generated operations are replaced, manual operations are retained,
         and every final grade is rebuilt from imported source data. This
         method does not commit the surrounding database transaction.
+
+        Operations are applied one priority tier at a time (lowest first)
+        across all submissions. Within a tier, each operation sees the
+        student's other grades as they were at the start of that tier via
+        ``GradeContext.student_grades``.
+
+        Initial scores come from ``submissions.total_score``. Missing
+        submissions start at 0 and ungraded submissions start as ``None``.
         """
         policies_by_id = {policy.id: policy for policy in self._policies}
         policies_by_type: dict[str, Policy] = {}
@@ -166,23 +178,36 @@ class CourseManager:
         try:
             self.db_conn.execute(
                 "DELETE FROM grade_operations WHERE policy IS NOT NULL")
+            manual_keys = {
+                (operation.sid, operation.assignment_id, operation.priority):
+                    operation.id
+                for operation in self.get_rows(GradeOperation)
+            }
             for policy in self._policies:
-                self.db_conn.executemany("""
-                    INSERT INTO grade_operations
-                      (sid, assignment_id, type, priority, parameters, policy)
-                    VALUES
-                      (?, ?, ?, ?, ?, ?)
-                """, [
-                    (
+                rows = []
+                for operation in policy.generate_operations():
+                    key = (operation.sid, operation.assignment_id, policy.priority)
+                    if key in manual_keys:
+                        raise ValueError(
+                            f"policy {policy.id} generated an operation for "
+                            f"{operation.sid}/{operation.assignment_id} at "
+                            f"priority {policy.priority}, which conflicts with "
+                            f"manual operation {manual_keys[key]}"
+                        )
+                    rows.append((
                         operation.sid,
                         operation.assignment_id,
                         policy.type,
                         policy.priority,
                         json.dumps(operation.parameters, sort_keys=True),
                         policy.id,
-                    )
-                    for operation in policy.generate_operations()
-                ])
+                    ))
+                self.db_conn.executemany("""
+                    INSERT INTO grade_operations
+                      (sid, assignment_id, type, priority, parameters, policy)
+                    VALUES
+                      (?, ?, ?, ?, ?, ?)
+                """, rows)
 
             students = {student.sid: student for student in self.get_rows(Student)}
             assignments = {
@@ -201,39 +226,53 @@ class CourseManager:
             rubric_items_applied_by_student = defaultdict(list)
             for rubric_item in self.get_rows(RubricItemApplied):
                 rubric_items_applied_by_student[rubric_item.sid].append(rubric_item)
-            operations_by_submission = defaultdict(list)
-            for operation in self.get_rows(GradeOperation):
-                operations_by_submission[
-                    (operation.sid, operation.assignment_id)
-                ].append(operation)
 
-            grades = []
-            for submission in self.get_rows(Submission):
-                questions = tuple(questions_by_assignment[submission.assignment_id])
+            submissions = {
+                (submission.sid, submission.assignment_id): submission
+                for submission in self.get_rows(Submission)
+            }
+            contexts: dict[tuple[str, str], GradeContext] = {}
+            # grade states per student, keyed by assignment ID
+            states: dict[str, dict[str, GradeState]] = defaultdict(dict)
+            for (sid, assignment_id), submission in submissions.items():
+                questions = tuple(questions_by_assignment[assignment_id])
                 question_ids = {question.id for question in questions}
-                context = GradeContext(
-                    student=students[submission.sid],
-                    assignment=assignments[submission.assignment_id],
+                contexts[(sid, assignment_id)] = GradeContext(
+                    student=students[sid],
+                    assignment=assignments[assignment_id],
                     submission=submission,
                     questions=questions,
                     question_scores=tuple(
                         score
-                        for score in question_scores_by_student[submission.sid]
+                        for score in question_scores_by_student[sid]
                         if score.question_id in question_ids
                     ),
-                    rubric_items=tuple(
-                        rubric_items_by_assignment[submission.assignment_id]
-                    ),
+                    rubric_items=tuple(rubric_items_by_assignment[assignment_id]),
                     rubric_items_applied=tuple(
                         rubric_item
-                        for rubric_item in rubric_items_applied_by_student[submission.sid]
-                        if rubric_item.assignment_id == submission.assignment_id
+                        for rubric_item in rubric_items_applied_by_student[sid]
+                        if rubric_item.assignment_id == assignment_id
                     ),
                 )
-                grade = GradeState(score=submission.total_score)
+                score = submission.total_score
+                if score is None and submission.status == 'Missing':
+                    score = 0.0
+                states[sid][assignment_id] = GradeState(score=score)
+
+            # Apply operations one priority tier at a time across all
+            # submissions, so operations can read other grades of the same
+            # student (e.g. clobbers) as of the start of their tier.
+            operations_by_priority = defaultdict(list)
+            for operation in self.get_rows(GradeOperation):
+                operations_by_priority[operation.priority].append(operation)
+            for priority in sorted(operations_by_priority):
+                snapshots = {
+                    sid: MappingProxyType(dict(student_states))
+                    for sid, student_states in states.items()
+                }
                 for operation in sorted(
-                    operations_by_submission[(submission.sid, submission.assignment_id)],
-                    key=lambda item: (item.priority, item.id),
+                    operations_by_priority[priority],
+                    key=lambda item: item.id,
                 ):
                     if operation.policy is None:
                         policy = policies_by_type.get(operation.type)
@@ -252,12 +291,24 @@ class CourseManager:
                         raise ValueError(
                             f"operation {operation.id} parameters must be an object"
                         )
-                    grade = policy.apply(context, grade, parameters)
+                    context = contexts[(operation.sid, operation.assignment_id)]
+                    context = context._replace(
+                        student_grades=snapshots[operation.sid])
+                    states[operation.sid][operation.assignment_id] = policy.apply(
+                        context,
+                        states[operation.sid][operation.assignment_id],
+                        parameters,
+                    )
+
+            grades = []
+            for sid, assignment_id in submissions:
+                grade = states[sid][assignment_id]
                 grades.append(Grade(
-                    sid=submission.sid,
-                    assignment_id=submission.assignment_id,
+                    sid=sid,
+                    assignment_id=assignment_id,
                     score=grade.score,
                     comments='\n'.join(grade.comments) or None,
+                    excused=int(grade.excused),
                 ))
 
             self.db_conn.execute("DELETE FROM grades")

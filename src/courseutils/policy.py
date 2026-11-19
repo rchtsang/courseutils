@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import timedelta
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Iterable, Mapping, NamedTuple
 
 from .models import (
@@ -29,6 +30,9 @@ class GradeContext(NamedTuple):
     question_scores: tuple[QuestionScore, ...]
     rubric_items: tuple[RubricItem, ...]
     rubric_items_applied: tuple[RubricItemApplied, ...]
+    student_grades: Mapping[str, "GradeState"] = MappingProxyType({})
+    """This student's grade states, keyed by assignment ID, as of the start
+    of the priority tier currently being applied."""
 
 
 class GradeState(NamedTuple):
@@ -37,10 +41,16 @@ class GradeState(NamedTuple):
     score: float | None
     comments: tuple[str, ...] = ()
     waived_lateness: timedelta = timedelta()
+    excused: bool = False
 
 
 def parse_timedelta(value: str) -> timedelta:
-    """Parse Gradescope and Python ``timedelta`` string representations."""
+    """Parse Gradescope and Python ``timedelta`` string representations.
+
+    An empty string (e.g. a missing submission) is zero lateness.
+    """
+    if not value.strip():
+        return timedelta()
     if ', ' in value:
         day_part, value = value.split(', ', maxsplit=1)
         days = int(day_part.removesuffix(' days').removesuffix(' day'))
@@ -394,4 +404,179 @@ class AdjustmentPolicy(Policy):
         return grade._replace(
             score=score,
             comments=grade.comments + (comment,),
+        )
+
+
+class DropPolicy(Policy):
+    """Excuse specific student submissions, e.g. a quiz dropped for cause.
+
+    Drops are targeted: every student in ``student_ids`` is dropped from
+    every assignment in ``assignment_ids``. With neither given, the policy
+    generates nothing and only handles manual ``drop`` operations added with
+    :meth:`CourseManager.add_operation`. Giving only one is rejected, so a
+    drop can never apply to a whole class by accident.
+
+    A dropped grade keeps its score for the record but is marked
+    excused, which removes it from the Canvas grade calculation.
+    :class:`ClobberPolicy` never clobbers an excused grade or uses an
+    excused exam.
+    """
+
+    type = "drop"
+
+    def __init__(
+        self,
+        course: "CourseManager",
+        id: str,
+        priority: int,
+        student_ids: Iterable[str] = (),
+        assignment_ids: Iterable[str] = (),
+        reason: str = "",
+    ):
+        """
+        Configure a targeted drop.
+
+        :param student_ids:     students receiving the drop
+        :param assignment_ids:  assignments dropped for those students
+                                (give both, or neither for a handler-only
+                                policy)
+        :param reason:          optional explanation for final grade comments
+        """
+        super().__init__(
+            course,
+            id,
+            priority,
+            assignment_ids=assignment_ids,
+            student_ids=student_ids,
+        )
+        if bool(self.student_ids) != bool(self.assignment_ids):
+            raise ValueError(
+                "drop policies require both student_ids and assignment_ids "
+                "(or neither, to only handle manual drops)"
+            )
+        self.reason = reason
+
+    def generate_operations(self) -> Iterable[Operation]:
+        if not self.student_ids:
+            return
+        for submission in self.submissions():
+            yield Operation(
+                submission.sid,
+                submission.assignment_id,
+                {'reason': self.reason},
+            )
+
+    def apply(self, context, grade, parameters):
+        reason = str(parameters.get('reason', ''))
+        comment = "Dropped" + (f" ({reason})" if reason else "")
+        return grade._replace(
+            excused=True,
+            comments=grade.comments + (comment,),
+        )
+
+
+class ClobberPolicy(Policy):
+    """Replace quiz scores with a covering exam's percentage when higher.
+
+    Each exam lists the quizzes it covers. When a quiz operation is applied,
+    the student's best covering exam percentage (as of this policy's
+    priority, so operations with lower priority values are reflected) is
+    scaled to the quiz's max points and replaces the quiz score if higher.
+    Excused (dropped) or ungraded quizzes, and excused or ungraded exams,
+    are never used.
+    """
+
+    type = "clobber"
+
+    def __init__(
+        self,
+        course: "CourseManager",
+        id: str,
+        priority: int,
+        clobbers: Mapping[str, Iterable[str]],
+        student_ids: Iterable[str] | None = None,
+    ):
+        """
+        Configure exam-to-quiz clobbering.
+
+        :param clobbers:     map of exam assignment ID to the quiz assignment
+                             IDs that exam may clobber
+        :param student_ids:  optional student IDs to target
+        """
+        exams_by_quiz: dict[str, list[str]] = defaultdict(list)
+        for exam_id, quiz_ids in clobbers.items():
+            for quiz_id in quiz_ids:
+                if quiz_id == exam_id:
+                    raise ValueError(f"{exam_id} cannot clobber itself")
+                exams_by_quiz[quiz_id].append(exam_id)
+        if not exams_by_quiz:
+            raise ValueError("clobbers must map at least one exam to a quiz")
+        super().__init__(
+            course,
+            id,
+            priority,
+            assignment_ids=exams_by_quiz,
+            student_ids=student_ids,
+        )
+        self.exams_by_quiz = {
+            quiz_id: tuple(exam_ids) for quiz_id, exam_ids in exams_by_quiz.items()
+        }
+        self._max_points: dict[str, float] | None = None
+
+    def generate_operations(self) -> Iterable[Operation]:
+        self._max_points = None  # re-read assignment points on each build
+        for submission in self.submissions():
+            yield Operation(
+                submission.sid,
+                submission.assignment_id,
+                {'exams': list(self.exams_by_quiz[submission.assignment_id])},
+            )
+
+    def max_points(self, assignment_id: str) -> float:
+        """Return an assignment's max points, falling back to its questions."""
+        if self._max_points is None:
+            question_points: dict[str, float] = defaultdict(float)
+            for question in self.course.get_rows(Question):
+                question_points[question.assignment_id] += question.max_points
+            self._max_points = {
+                assignment.id: (
+                    assignment.max_points
+                    if assignment.max_points
+                    else question_points.get(assignment.id, 0.0)
+                )
+                for assignment in self.course.get_rows(Assignment)
+            }
+        points = self._max_points.get(assignment_id)
+        if not points:
+            raise ValueError(f"cannot determine max points for {assignment_id}")
+        return points
+
+    def apply(self, context, grade, parameters):
+        if grade.excused or grade.score is None:
+            return grade
+        exam_ids = parameters.get('exams', ())
+        if isinstance(exam_ids, str) or not isinstance(exam_ids, Iterable):
+            raise ValueError("clobber exams must be a list of assignment IDs")
+
+        best: tuple[float, str] | None = None
+        for exam_id in exam_ids:
+            exam = context.student_grades.get(str(exam_id))
+            if exam is None or exam.excused or exam.score is None:
+                continue
+            fraction = exam.score / self.max_points(str(exam_id))
+            if best is None or fraction > best[0]:
+                best = (fraction, str(exam_id))
+        if best is None:
+            return grade
+
+        fraction, exam_id = best
+        score = fraction * self.max_points(context.assignment.id)
+        if score <= grade.score:
+            return grade
+        return grade._replace(
+            score=score,
+            comments=grade.comments + (
+                f"Clobbered by {exam_id} ({fraction:.1%}): "
+                f"{grade.score:g} -> {score:g} points",
+            ),
         )
