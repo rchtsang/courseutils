@@ -98,6 +98,14 @@ class GradescopeImportTests(unittest.TestCase):
             [('s1', 4.0)],
         )
 
+    def test_evaluation_for_unknown_question_raises_clear_error(self):
+        exports = Path(self.tempdir.name) / "exports"
+        write_csv(exports / "evaluations-quiz1" / "2_Extra.csv", EVAL_HEADER, [])
+
+        with self.assertRaisesRegex(ValueError, r"2_Extra\.csv -> quiz1_q2"):
+            self.course.gradescope.load_assignment_data('quiz1')
+        self.assertEqual(self.course.get_rows(Submission), [])
+
     def test_blank_total_score_is_null(self):
         self.load()
 

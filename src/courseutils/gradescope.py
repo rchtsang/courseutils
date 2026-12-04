@@ -139,7 +139,7 @@ class GradescopeManager:
 
         last_updated = datetime.now().isoformat()
 
-        with open(path, 'r', newline='') as f:
+        with open(path, 'r', newline='', encoding='utf-8-sig') as f:
             assert (fieldnames := csv.DictReader(f).fieldnames) is not None, \
                 "could not find fieldnames: {}".format(str(path))
 
@@ -197,7 +197,7 @@ class GradescopeManager:
 
         entries = []
         skipped = []
-        with open(path, 'r', newline='') as f:
+        with open(path, 'r', newline='', encoding='utf-8-sig') as f:
             fieldnames = []
             assert (_fieldnames := csv.DictReader(f).fieldnames) is not None, \
                 "could not find fieldnames: {}".format(str(path))
@@ -302,6 +302,42 @@ class GradescopeManager:
             'skipped': skipped,
         }
 
+    def _check_references(self, assignment_id: str, data: dict[str, list[dict]]):
+        """Raise a descriptive error for data that would violate a foreign key."""
+        if not self.db_conn.execute(
+            "SELECT 1 FROM assignments WHERE id = ?", (assignment_id,)
+        ).fetchone():
+            raise ValueError(
+                f"assignment {assignment_id!r} is not in the assignments table; "
+                "create it (e.g. with examples/initialize_course.py or "
+                "cm.canvas.create_assignment) before importing its exports"
+            )
+
+        known = {question['id'] for question in data['questions']} | {
+            row['id'] for row in self.db_conn.execute(
+                "SELECT id FROM questions WHERE assignment_id = ?",
+                (assignment_id,),
+            )
+        }
+        missing = {}
+        directory = self.grading_path / f"evaluations-{assignment_id}"
+        for path in sorted(directory.glob("*.csv")):
+            m = EVAL_FILENAME_PTRN.search(path.name)
+            question_id = f"{assignment_id}_q{m.group('q')}"
+            if question_id not in known:
+                missing[path.name] = question_id
+        if missing:
+            scores_path = self.grading_path / f"scores-{assignment_id}.csv"
+            raise ValueError(
+                f"evaluation files in {directory} refer to questions that are "
+                f"not question columns of {scores_path}:\n" + "\n".join(
+                    f"  {name} -> {question_id}"
+                    for name, question_id in missing.items()
+                ) + f"\nquestions found: {sorted(known) or 'none'}\n"
+                "question columns must look like 'N: Title (P pts)' and "
+                "evaluation files like 'N_Title.csv'"
+            )
+
     def load_assignment_data(self, assignment_id: str) -> list[dict[str, str]]:
         """
         Process assignment data from exported gradescope evaluations and scores
@@ -324,6 +360,7 @@ class GradescopeManager:
             data = {}
             data.update(scores)
             data.update(evaluations)
+            self._check_references(assignment_id, data)
 
             for table, keys in (
                 ('questions', ['id']),
