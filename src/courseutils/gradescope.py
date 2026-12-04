@@ -27,6 +27,8 @@ _castint = lambda s: int(s, 0) if s else 0
 _castflt = lambda s: float(s) if s else 0.0
 
 GRADES_COMMON_COLS = [
+    ("Name", _caststr),
+    # older exports split the name
     ("First Name", _caststr),
     ("Last Name", _caststr),
     ("SID", _caststr),
@@ -67,8 +69,6 @@ RUBRIC_COLNAME_MAPPING = {
     _map_colname(c): cast_fn for c, cast_fn in RUBRIC_COMMON_COLS
 }
 
-GRADES_TBL_FIELDS = list(GRADES_COLNAME_MAPPING.keys())
-GRADES_TBL_FIELDS.insert(4, "assignment")
 
 
 class GradescopeManager:
@@ -120,11 +120,16 @@ class GradescopeManager:
         path = self.grading_path / f"scores-{assignment_id}.csv"
         assert path.exists(), "file not found: {}".format(str(path))
 
+        question_cols = set()
+
         def coltype(k, v):
             if k in GRADES_COLNAME_MAPPING:
                 return GRADES_COLNAME_MAPPING[k](v)
-            else:
+            elif k in question_cols:
                 return float(v) if v else 0.0
+            else:
+                # unrecognized columns are not stored; keep them as text
+                return v
 
         tables = get_tablenames(self.db_conn)
 
@@ -141,6 +146,7 @@ class GradescopeManager:
             for fieldname in fieldnames:
                 if not (m := QUESTION_NAME_PTRN.search(fieldname)):
                     continue
+                question_cols.add(_map_colname(fieldname))
                 questions.append(dict(
                     id=f"{assignment_id}_q{m.group('q')}",
                     assignment_id=assignment_id,

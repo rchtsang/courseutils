@@ -8,7 +8,7 @@ from courseutils.models import QuestionScore, RubricItemApplied, Submission
 
 
 SCORES_HEADER = [
-    "First Name", "Last Name", "SID", "Email", "Sections",
+    "Name", "SID", "Email", "Sections",
     "1: Short Answer (5.0 pts)", "Total Score", "Max Points", "Status",
     "Submission ID", "Submission Time", "Lateness (H:M:S)", "View Count",
     "Submission Count",
@@ -51,11 +51,11 @@ class GradescopeImportTests(unittest.TestCase):
 
         exports = root / "exports"
         write_csv(exports / "scores-quiz1.csv", SCORES_HEADER, [
-            ["S", "One", "s1", "s1@example.edu", "", "4", "4", "5", "Graded",
+            ["S One", "s1", "s1@example.edu", "", "4", "4", "5", "Graded",
              "101", "2026-01-01 10:00:00 -0500", "0:00:00", "1", "1"],
-            ["S", "Two", "s2", "s2@example.edu", "", "", "", "5", "Ungraded",
+            ["S Two", "s2", "s2@example.edu", "", "", "", "5", "Ungraded",
              "102", "2026-01-01 10:00:00 -0500", "0:00:00", "1", "1"],
-            ["Not", "Enrolled", "x9", "x9@example.edu", "", "5", "5", "5",
+            ["Not Enrolled", "x9", "x9@example.edu", "", "5", "5", "5",
              "Graded", "103", "2026-01-01 10:00:00 -0500", "0:00:00", "1", "1"],
         ])
         (exports / "evaluations-quiz1").mkdir()
@@ -81,6 +81,22 @@ class GradescopeImportTests(unittest.TestCase):
         self.assertEqual({row['sid'] for row in skipped}, {'x9'})
         self.assertEqual(
             {s.sid for s in self.course.get_rows(Submission)}, {'s1', 's2'})
+
+    def test_legacy_first_last_name_scores_export(self):
+        exports = Path(self.tempdir.name) / "exports"
+        write_csv(exports / "scores-quiz1.csv", [
+            "First Name", "Last Name", *SCORES_HEADER[1:],
+        ], [
+            ["S", "One", "s1", "s1@example.edu", "", "4", "4", "5", "Graded",
+             "101", "2026-01-01 10:00:00 -0500", "0:00:00", "1", "1"],
+        ])
+
+        self.load()
+
+        self.assertEqual(
+            [(s.sid, s.total_score) for s in self.course.get_rows(Submission)],
+            [('s1', 4.0)],
+        )
 
     def test_blank_total_score_is_null(self):
         self.load()
