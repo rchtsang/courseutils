@@ -17,7 +17,7 @@ from .models import (
     Submission,
     TABLE_NAMES,
 )
-from .policy import GradeContext, GradeState, Policy
+from .policy import GradeContext, GradeState, Policy, question_breakdown
 
 if TYPE_CHECKING:
     from .canvas import CanvasManager
@@ -161,6 +161,10 @@ class CourseManager:
         student's other grades as they were at the start of that tier via
         ``GradeContext.student_grades``.
 
+        Grade comments start with a per-question breakdown and grader
+        comments (see :func:`courseutils.policy.question_breakdown`),
+        followed by a note from each operation that changed the grade.
+
         Initial scores come from ``submissions.total_score``. Missing
         submissions start at 0 and ungraded submissions start as ``None``.
         """
@@ -257,7 +261,10 @@ class CourseManager:
                 score = submission.total_score
                 if score is None and submission.status == 'Missing':
                     score = 0.0
-                states[sid][assignment_id] = GradeState(score=score)
+                states[sid][assignment_id] = GradeState(
+                    score=score,
+                    comments=question_breakdown(contexts[(sid, assignment_id)]),
+                )
 
             # Apply operations one priority tier at a time across all
             # submissions, so operations can read other grades of the same

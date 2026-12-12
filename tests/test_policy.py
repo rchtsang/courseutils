@@ -168,6 +168,52 @@ class PolicyPipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.course.build_grades()
 
+    def test_grade_comments_break_down_questions(self):
+        db = self.course.db_conn
+        db.executemany("""
+            INSERT INTO questions (id, assignment_id, title, max_points)
+            VALUES (?, 'hw1', ?, ?)
+        """, [
+            ('hw1_q10', 'Essay', 50),
+            ('hw1_q1.2', None, 20),
+            ('hw1_q1.1', 'Setup', 30),
+        ])
+        db.executemany("""
+            INSERT INTO question_scores
+              (sid, question_id, score, adjustment, comments, grader, tags)
+            VALUES ('student-1', ?, ?, 0, ?, 'TA', '')
+        """, [
+            ('hw1_q1.1', 25, 'missing units\nsee solution'),
+            ('hw1_q10', 45.5, ''),
+        ])
+        self.course.register_policies([
+            AdjustmentPolicy(
+                self.course,
+                id='bonus',
+                priority=10,
+                adjustment=Adjustment(points=5),
+                reason='bonus',
+                assignment_ids=('hw1',),
+            ),
+        ])
+
+        self.course.build_grades()
+
+        grades = {
+            (grade.sid, grade.assignment_id): grade
+            for grade in self.course.get_rows(Grade)
+        }
+        self.assertEqual(grades[('student-1', 'hw1')].comments, "\n".join([
+            "Q1.1 (Setup): 25/30",
+            "  missing units",
+            "  see solution",
+            "Q1.2: -/20",
+            "Q10 (Essay): 45.5/50",
+            "Score adjustment: 100 -> 105 points (bonus)",
+        ]))
+        # no question scores: no breakdown
+        self.assertIsNone(grades[('student-1', 'hw2')].comments)
+
     def test_extension_targets_specific_student_and_assignment(self):
         self.course.register_policies([
             ExtensionPolicy(

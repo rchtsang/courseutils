@@ -44,6 +44,44 @@ class GradeState(NamedTuple):
     excused: bool = False
 
 
+def _question_number(question: Question) -> str:
+    """Return a question's Gradescope number, e.g. ``"1.2"`` for ``hw0_q1.2``."""
+    return question.id.rsplit('_q', 1)[-1]
+
+
+def _question_sort_key(question: Question) -> tuple:
+    return tuple(
+        int(part) if part.isdigit() else part
+        for part in _question_number(question).split('.')
+    )
+
+
+def question_breakdown(context: GradeContext) -> tuple[str, ...]:
+    """Describe a student's score on each question, with grader comments.
+
+    Returns one ``Q<n> (<title>): <score>/<max>`` line per question, in
+    question order, each followed by that question's grader comments
+    (indented). Questions without a score for this student show ``-``.
+    Returns nothing if the student has no question scores.
+    """
+    scores = {score.question_id: score for score in context.question_scores}
+    if not scores:
+        return ()
+    lines = []
+    for question in sorted(context.questions, key=_question_sort_key):
+        label = f"Q{_question_number(question)}"
+        if question.title:
+            label += f" ({question.title.strip()})"
+        score = scores.get(question.id)
+        points = f"{score.score:g}" if score is not None else "-"
+        lines.append(f"{label}: {points}/{question.max_points:g}")
+        if score is not None and score.comments and score.comments.strip():
+            lines.extend(
+                f"  {line}" for line in score.comments.strip().splitlines()
+            )
+    return tuple(lines)
+
+
 def parse_timedelta(value: str) -> timedelta:
     """Parse Gradescope and Python ``timedelta`` string representations.
 
