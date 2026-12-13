@@ -38,7 +38,8 @@ GRADES_COMMON_COLS = [
     ("Total Score", lambda s: float(s) if s else None),
     ("Max Points", _castflt),
     ("Status", _caststr),
-    ("Submission ID", lambda s: int(s, 0) if s else None),
+    # Gradescope ID, or "external" for data that did not come from Gradescope
+    ("Submission ID", lambda s: s.strip() or None),
     ("Submission Time", _caststr),
     ("Lateness (H:M:S)", _caststr),
     ("View Count", _castint),

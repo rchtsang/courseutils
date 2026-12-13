@@ -170,6 +170,31 @@ cm.db_conn.commit()
 
 Re-importing updates rows in place. It's safe to repeat after regrades.
 
+### Data that didn't come from Gradescope
+
+To import scores from somewhere else (paper quizzes, another tool), write a
+scores CSV in the same format, with `Submission ID` set to `external`.
+Every column below must be present, though most can be blank:
+
+```csv
+Name,SID,Email,1: Problem 1 (5.0 pts),2: Problem 2 (5.0 pts),Total Score,Max Points,Status,Submission ID,Submission Time,Lateness (H:M:S),View Count,Submission Count
+Ada Lovelace,12345678,ada@example.edu,4,5,9,10,Graded,external,,,,
+```
+
+- `Status` must be `Graded`, `Ungraded` or `Missing`.
+- `Total Score` is the score that gets graded. Leave it blank for ungraded
+  work.
+- The question columns (`N: Title (P pts)`) are optional. They only fill in
+  `questions`.
+- The `evaluations-<id>/` folder must exist, but it can be empty. Per-question
+  scores, and with them the breakdown in grade comments, come only from
+  `N_Title.csv` evaluation files in it (same columns as a Gradescope
+  evaluation export).
+
+`submissions.submission_id` is stored as text: a Gradescope ID, or
+`external`. Several external rows can share the value; real Gradescope IDs
+must be unique.
+
 ## 6. Configure grading policies
 
 Policies live in Python, not the database. **Register them in every session**

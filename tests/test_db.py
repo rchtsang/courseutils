@@ -28,8 +28,11 @@ class MigrationTests(unittest.TestCase):
               ('s1', 1, 'One, S', 'S One', 's1@example.edu', NULL, NULL, 'enrolled');
             INSERT INTO assignments VALUES ('q1', 1, NULL, 'Quiz 1', 'quiz', 10);
             INSERT INTO submissions VALUES
-              ('s1', 'q1', 7, 'Graded', NULL, '', '0:00:00', 0, 1, '2026-01-01');
+              ('s1', 'q1', 7, 'Graded', 101, '', '0:00:00', 0, 1, '2026-01-01');
             INSERT INTO grades VALUES ('s1', 'q1', 7, 'kept');
+            INSERT INTO grade_operations
+              (sid, assignment_id, type, priority, parameters, policy)
+            VALUES ('s1', 'q1', 'drop', 5, '{}', NULL);
         """)
         old.commit()
         self.assertEqual(old.execute("PRAGMA user_version").fetchone()[0], 1)
@@ -46,6 +49,31 @@ class MigrationTests(unittest.TestCase):
         )
         with self.assertRaises(sqlite3.IntegrityError):
             db_conn.execute("UPDATE grades SET excused = 2")
+        # rebuilding submissions must not cascade-delete dependent rows
+        self.assertEqual(
+            db_conn.execute("SELECT count(*) FROM grade_operations").fetchone()[0], 1)
+        self.assertEqual(
+            db_conn.execute("SELECT submission_id FROM submissions").fetchone()[0],
+            '101',
+        )
+        # external submissions are exempt from the uniqueness constraint
+        db_conn.executescript("""
+            INSERT INTO students VALUES
+              ('s2', 2, 'Two, S', 'S Two', 's2@example.edu', NULL, NULL, 'enrolled'),
+              ('s3', 3, 'Three, S', 'S Three', 's3@example.edu', NULL, NULL, 'enrolled');
+            INSERT INTO submissions VALUES
+              ('s2', 'q1', 5, 'Graded', 'external', '', '0:00:00', 0, 1, ''),
+              ('s3', 'q1', 6, 'Graded', 'external', '', '0:00:00', 0, 1, '');
+        """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            db_conn.execute("""
+                UPDATE submissions SET submission_id = '101' WHERE sid = 's2'
+            """)
+        # foreign keys are enforced again after migrating
+        self.assertEqual(db_conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+        with self.assertRaises(sqlite3.IntegrityError):
+            db_conn.execute(
+                "INSERT INTO grades (sid, assignment_id) VALUES ('x', 'y')")
         db_conn.close()
 
         # reopening is a no-op

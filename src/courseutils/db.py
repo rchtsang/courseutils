@@ -6,7 +6,7 @@ from pathlib import Path
 DB_SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 
 # Current schema version. ``schema.sql`` always describes this version.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 def _columns(db_conn: sql.Connection, table: str) -> set[str]:
     return {row[1] for row in db_conn.execute(f"PRAGMA table_info({table})")}
@@ -23,10 +23,66 @@ def _migrate_v2(db_conn: sql.Connection):
         )
 
 
+def _migrate_v3(db_conn: sql.Connection):
+    """Store ``submissions.submission_id`` as TEXT, allowing ``'external'``.
+
+    SQLite cannot change a column type in place, so the table is rebuilt
+    (https://sqlite.org/lang_altertable.html#otheralter). Foreign keys must
+    be off (see :func:`_migrate`) so rows in ``grades`` and
+    ``grade_operations`` are not cascade-deleted when the old table is
+    dropped.
+    """
+    column_types = {
+        row[1]: row[2].upper()
+        for row in db_conn.execute("PRAGMA table_info(submissions)")
+    }
+    if column_types['submission_id'] != 'TEXT':
+        db_conn.execute("""
+            CREATE TABLE submissions_v3 (
+              sid TEXT NOT NULL,
+              assignment_id TEXT NOT NULL,
+              total_score REAL,
+              status TEXT NOT NULL CHECK (status IN ('Graded', 'Ungraded', 'Missing')),
+              submission_id TEXT,
+              submission_time TEXT NOT NULL,
+              lateness TEXT NOT NULL,
+              view_count INTEGER,
+              submission_count INTEGER,
+              last_updated TEXT NOT NULL,
+
+              PRIMARY KEY (sid, assignment_id),
+
+              FOREIGN KEY (sid) REFERENCES students (sid)
+                ON UPDATE CASCADE
+                ON DELETE CASCADE,
+
+              FOREIGN KEY (assignment_id) REFERENCES assignments (id)
+                ON UPDATE CASCADE
+                ON DELETE CASCADE
+            )
+        """)
+        db_conn.execute("""
+            INSERT INTO submissions_v3
+            SELECT sid, assignment_id, total_score, status,
+                   CAST(submission_id AS TEXT), submission_time, lateness,
+                   view_count, submission_count, last_updated
+            FROM submissions
+        """)
+        db_conn.execute("DROP TABLE submissions")
+        db_conn.execute("ALTER TABLE submissions_v3 RENAME TO submissions")
+    db_conn.execute("DROP INDEX IF EXISTS unique_submission_id")
+    db_conn.execute("""
+        CREATE UNIQUE INDEX unique_submission_id
+          ON submissions (submission_id)
+          WHERE submission_id IS NOT NULL AND submission_id != 'external'
+    """)
+
+
 # Idempotent functions upgrading an existing database *to* each version.
 # Databases created before migrations existed are at version 1.
 MIGRATIONS: dict[int, Callable[[sql.Connection], None]] = {
     2: _migrate_v2,
+    3: _migrate_v3,
 }
 
 
@@ -38,10 +94,19 @@ def _migrate(db_conn: sql.Connection):
     if version < 1:
         raise RuntimeError(
             f"database has unknown schema version {version}; cannot migrate")
+    # foreign_keys cannot change inside a transaction; it is turned back on
+    # by the schema script that open_db runs afterwards
+    db_conn.execute("PRAGMA foreign_keys = OFF")
     db_conn.execute("BEGIN")
     try:
         for target in range(version + 1, SCHEMA_VERSION + 1):
             MIGRATIONS[target](db_conn)
+        violations = db_conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise RuntimeError(
+                f"migration would leave {len(violations)} foreign key "
+                f"violations, e.g. {tuple(violations[0])}"
+            )
         db_conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     except Exception:
         db_conn.execute("ROLLBACK")

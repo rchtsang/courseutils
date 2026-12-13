@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS submissions (
   assignment_id TEXT NOT NULL,
   total_score REAL,
   status TEXT NOT NULL CHECK (status IN ('Graded', 'Ungraded', 'Missing')),
-  submission_id INTEGER,
+  -- Gradescope submission ID, or 'external' for data not from Gradescope
+  submission_id TEXT,
   submission_time TEXT NOT NULL,
   lateness TEXT NOT NULL,
   view_count INTEGER,
@@ -82,10 +83,10 @@ CREATE TABLE IF NOT EXISTS submissions (
     ON UPDATE CASCADE
     ON DELETE CASCADE
 );
--- enforce uniqueness on non-null submission_ids
+-- enforce uniqueness on Gradescope submission_ids
 CREATE UNIQUE INDEX IF NOT EXISTS unique_submission_id
   ON submissions (submission_id)
-  WHERE submission_id IS NOT NULL;
+  WHERE submission_id IS NOT NULL AND submission_id != 'external';
 
 -- final assignment grades after processing submissions
 CREATE TABLE IF NOT EXISTS grades (

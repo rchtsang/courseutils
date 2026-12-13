@@ -106,6 +106,22 @@ class GradescopeImportTests(unittest.TestCase):
             self.course.gradescope.load_assignment_data('quiz1')
         self.assertEqual(self.course.get_rows(Submission), [])
 
+    def test_external_submissions(self):
+        exports = Path(self.tempdir.name) / "exports"
+        rows = [
+            [name, sid, f"{sid}@example.edu", "", "3", "3", "5", "Graded",
+             "external", "", "0:00:00", "", ""]
+            for name, sid in (("S One", "s1"), ("S Two", "s2"))
+        ]
+        write_csv(exports / "scores-quiz1.csv", SCORES_HEADER, rows)
+
+        self.load()
+
+        self.assertEqual(
+            sorted((s.sid, s.submission_id) for s in self.course.get_rows(Submission)),
+            [('s1', 'external'), ('s2', 'external')],
+        )
+
     def test_blank_total_score_is_null(self):
         self.load()
 

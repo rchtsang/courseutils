@@ -40,7 +40,7 @@ class Submission(NamedTuple):
     assignment_id: str
     total_score: float | None
     status: str
-    submission_id: int | None
+    submission_id: str | None  # Gradescope ID, or 'external'
     submission_time: str
     lateness: str
     view_count: int | None
