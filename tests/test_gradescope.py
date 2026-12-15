@@ -122,6 +122,18 @@ class GradescopeImportTests(unittest.TestCase):
             [('s1', 'external'), ('s2', 'external')],
         )
 
+    def test_rows_shorter_than_header(self):
+        exports = Path(self.tempdir.name) / "exports"
+        write_csv(exports / "scores-quiz1.csv", SCORES_HEADER, [
+            ["S One", "s1", "s1@example.edu", "", "", "", "5", "Missing"],
+        ])
+
+        self.load()
+
+        [submission] = self.course.get_rows(Submission)
+        self.assertEqual(
+            (submission.status, submission.submission_id), ('Missing', None))
+
     def test_blank_total_score_is_null(self):
         self.load()
 

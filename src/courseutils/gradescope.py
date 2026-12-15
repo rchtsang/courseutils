@@ -39,7 +39,8 @@ GRADES_COMMON_COLS = [
     ("Max Points", _castflt),
     ("Status", _caststr),
     # Gradescope ID, or "external" for data that did not come from Gradescope
-    ("Submission ID", lambda s: s.strip() or None),
+    # (None when a row is shorter than the header)
+    ("Submission ID", lambda s: (s or '').strip() or None),
     ("Submission Time", _caststr),
     ("Lateness (H:M:S)", _caststr),
     ("View Count", _castint),
