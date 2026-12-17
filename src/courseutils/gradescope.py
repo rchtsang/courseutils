@@ -104,22 +104,27 @@ class GradescopeManager:
         }
 
 
-    def _process_scores(
-        self,
+    @staticmethod
+    def process_scores(
+        path: Path,
         assignment_id: str,
-        roster: set[str],
+        roster: set[str] | None = None,
     ) -> dict[str,list[dict]]:
         """
-        Process gradescope-formatted csv scores file
+        Process a gradescope-formatted csv scores file
 
-        :param      assignment_id:      assignment id to load
+        Submissions keep every recognized column (e.g. ``name`` and
+        ``email``), not only the columns of the ``submissions`` table.
+
+        :param      path:               scores csv file
+        :type       path:               Path
+        :param      assignment_id:      assignment id the scores belong to
         :type       assignment_id:      str
-        :param      roster:             student IDs present in the database;
-                                        other rows are skipped
+        :param      roster:             student IDs to keep; rows for other
+                                        students are skipped. None keeps all.
         :returns:   extracted questions, submissions, and skipped rows
         :rtype:     dict[str,list[dict]]
         """
-        path = self.grading_path / f"scores-{assignment_id}.csv"
         assert path.exists(), "file not found: {}".format(str(path))
 
         question_cols = set()
@@ -132,8 +137,6 @@ class GradescopeManager:
             else:
                 # unrecognized columns are not stored; keep them as text
                 return v
-
-        tables = get_tablenames(self.db_conn)
 
         questions = []
         submissions = []
@@ -161,16 +164,12 @@ class GradescopeManager:
 
             for row in reader:
                 submission = { k: coltype(k, v) for k, v in row.items() }
-                if submission.get('sid') not in roster:
-                    skipped.append(self._skipped_row(path, submission))
+                if roster is not None and submission.get('sid') not in roster:
+                    skipped.append(GradescopeManager._skipped_row(path, submission))
                     continue
                 submission['assignment_id'] = assignment_id
                 submission['last_updated'] = last_updated
-
-                submissions.append({
-                    k: v for k, v in submission.items() \
-                    if k in tables['submissions']
-                })
+                submissions.append(submission)
 
         return {
             'questions': questions,
@@ -179,12 +178,26 @@ class GradescopeManager:
         }
 
 
-    def _process_evaluation(
-        self,
+    @staticmethod
+    def process_evaluation(
         path: Path,
         assignment_id: str,
-        roster: set[str],
+        roster: set[str] | None = None,
     ) -> dict[str,list[dict]]:
+        """
+        Process one gradescope-exported question evaluation csv file
+
+        :param      path:               evaluation csv file, named like
+                                        ``N_Title.csv``
+        :type       path:               Path
+        :param      assignment_id:      assignment id the question belongs to
+        :type       assignment_id:      str
+        :param      roster:             student IDs to keep; rows for other
+                                        students are skipped. None keeps all.
+        :returns:   extracted rubric items, question scores, applied rubric
+                    items, and skipped rows
+        :rtype:     dict[str,list[dict]]
+        """
         assert path.exists(), "file not found: {}".format(str(path))
         assert (m := EVAL_FILENAME_PTRN.search(path.name)), \
             "invalid naming convention: {}".format(str(path))
@@ -216,8 +229,8 @@ class GradescopeManager:
                 if row[fieldnames[0]] == "Point Values":
                     break
                 entry = { k: coltype(k, v) for k, v in row.items() }
-                if entry.get('sid') not in roster:
-                    skipped.append(self._skipped_row(path, entry))
+                if roster is not None and entry.get('sid') not in roster:
+                    skipped.append(GradescopeManager._skipped_row(path, entry))
                     continue
                 entries.append(entry)
 
@@ -266,21 +279,25 @@ class GradescopeManager:
             'skipped': skipped,
         }
 
-    def _process_evaluations(
-        self,
+    @staticmethod
+    def process_evaluations(
+        directory: Path,
         assignment_id: str,
-        roster: set[str],
+        roster: set[str] | None = None,
     ) -> dict[str,list[dict]]:
         """
-        Process gradescope-exported evaluations for an assignment
+        Process a directory of gradescope-exported evaluations for an assignment
 
+        :param      directory:          directory of evaluation csv files
+        :type       directory:          Path
         :param      assignment_id:      assignment identifier
         :type       assignment_id:      str
-        :param      roster:             student IDs present in the database
-        :returns:   extracted rubric items, question scores, and skipped rows
+        :param      roster:             student IDs to keep; rows for other
+                                        students are skipped. None keeps all.
+        :returns:   extracted rubric items, question scores, applied rubric
+                    items, and skipped rows
         :rtype:     dict[str,list[dict]]
         """
-        directory = self.grading_path / f"evaluations-{assignment_id}"
         assert directory.is_dir(), "not a directory: {}".format(str(directory))
 
         evaluations = list(directory.glob("*.csv"))
@@ -291,7 +308,8 @@ class GradescopeManager:
         skipped = []
 
         for path in evaluations:
-            extracted = self._process_evaluation(path, assignment_id, roster)
+            extracted = GradescopeManager.process_evaluation(
+                path, assignment_id, roster)
             question_scores.extend(extracted['question_scores'])
             rubric_items.extend(extracted['rubric_items'])
             rubric_items_applied.extend(extracted['rubric_items_applied'])
@@ -356,8 +374,17 @@ class GradescopeManager:
         roster = self._roster()
         self.db_conn.execute("SAVEPOINT load_assignment_data")
         try:
-            scores = self._process_scores(assignment_id, roster)
-            evaluations = self._process_evaluations(assignment_id, roster)
+            scores = self.process_scores(
+                self.grading_path / f"scores-{assignment_id}.csv",
+                assignment_id, roster)
+            evaluations = self.process_evaluations(
+                self.grading_path / f"evaluations-{assignment_id}",
+                assignment_id, roster)
+            submission_cols = get_tablenames(self.db_conn)['submissions']
+            scores['submissions'] = [
+                {k: v for k, v in submission.items() if k in submission_cols}
+                for submission in scores['submissions']
+            ]
             skipped = scores.pop('skipped') + evaluations.pop('skipped')
             data = {}
             data.update(scores)
