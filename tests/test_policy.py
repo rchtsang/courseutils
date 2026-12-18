@@ -420,6 +420,17 @@ class QuizPolicyTests(unittest.TestCase):
         self.assertIsNone(grades[('s2', 'quiz2')].score)
         self.assertAlmostEqual(grades[('s2', 'quiz1')].score, 5)
 
+    def test_clobber_treats_ungraded_quiz_as_zero(self):
+        self.set_scores({('s2', 'quiz2'): None}, status='Ungraded')
+        self.set_scores({('s2', 'final'): 100})
+        self.course.register_policies([self.clobber()])
+
+        grade = self.grades()[('s2', 'quiz2')]
+
+        # final 100/200 = 50% -> 10/20
+        self.assertAlmostEqual(grade.score, 10)
+        self.assertIn("0 (ungraded) -> 10 points", grade.comments)
+
     def test_missing_quiz_starts_at_zero_and_can_be_clobbered(self):
         self.set_scores({('s2', 'quiz2'): None}, status='Missing')
         self.set_scores({('s2', 'final'): 100})

@@ -520,8 +520,9 @@ class ClobberPolicy(Policy):
     the student's best covering exam percentage (as of this policy's
     priority, so operations with lower priority values are reflected) is
     scaled to the quiz's max points and replaces the quiz score if higher.
-    Excused (dropped) or ungraded quizzes, and excused or ungraded exams,
-    are never used.
+    An ungraded (NULL) quiz score counts as 0, so it is always replaced
+    when a covering exam can be used. Excused (dropped) quizzes are never
+    clobbered, and excused or ungraded exams are never used.
     """
 
     type = "clobber"
@@ -590,7 +591,7 @@ class ClobberPolicy(Policy):
         return points
 
     def apply(self, context, grade, parameters):
-        if grade.excused or grade.score is None:
+        if grade.excused:
             return grade
         exam_ids = parameters.get('exams', ())
         if isinstance(exam_ids, str) or not isinstance(exam_ids, Iterable):
@@ -609,12 +610,17 @@ class ClobberPolicy(Policy):
 
         fraction, exam_id = best
         score = fraction * self.max_points(context.assignment.id)
-        if score <= grade.score:
+        if grade.score is None:
+            # an ungraded quiz counts as 0
+            original = "0 (ungraded)"
+        elif score > grade.score:
+            original = f"{grade.score:g}"
+        else:
             return grade
         return grade._replace(
             score=score,
             comments=grade.comments + (
                 f"Clobbered by {exam_id} ({fraction:.1%}): "
-                f"{grade.score:g} -> {score:g} points",
+                f"{original} -> {score:g} points",
             ),
         )

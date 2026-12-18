@@ -215,6 +215,10 @@ Each policy has a unique `priority`, and lower priorities run first.
 | 20       | `LatePenaltyPolicy`       | 20%/day for unwaived lateness, max 50%               |
 | 50       | `ClobberPolicy`           | raises a quiz to the best covering exam % if higher   |
 
+A clobber treats an ungraded (NULL) quiz as 0, so the quiz gets the best
+covering exam %. Dropped quizzes are never clobbered. Exams that are
+dropped or ungraded are never used.
+
 Other built-ins: `ExtensionPolicy` (extra forgiven lateness for specific
 students/assignments) and `AdjustmentPolicy` (`Adjustment(points=...)` or
 `Adjustment(percent=...)`).
