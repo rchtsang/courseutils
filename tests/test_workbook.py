@@ -1,0 +1,277 @@
+import os
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+import openpyxl
+
+from courseutils import CourseManager
+from courseutils.models import Grade, GradeOperation, Student, Submission
+from courseutils.policy import DropPolicy
+from courseutils.workbook import (
+    GENERATED_NOTE,
+    TABLE_ORDER,
+    WorkbookConflictError,
+    WorkbookError,
+    convert_sqlite,
+)
+
+
+V1_SCHEMA = Path(__file__).parent / "fixtures" / "schema_v1.sql"
+
+
+def populate(conn):
+    conn.executescript("""
+        INSERT INTO sections VALUES (1, 'A01', 'MWF 10:00', 'Room 1');
+        INSERT INTO lab_sections VALUES (1, 'L01', 'Tu 14:00', 'Lab 1');
+        INSERT INTO students VALUES
+          ('00123', 1, 'One, S', 'S One', 's1@example.edu', 1, 1, 'enrolled'),
+          ('s2', 2, 'Two, S', 'S Two', 's2@example.edu', NULL, NULL, 'audit');
+        INSERT INTO assignments VALUES
+          ('quiz1', 11, NULL, 'Quiz 1', 'quiz', 10),
+          ('hw1', 12, 99, 'Homework 1', 'homework', NULL);
+        INSERT INTO assignment_groups VALUES ('quiz', 21, 0.25);
+        INSERT INTO submissions VALUES
+          ('00123', 'quiz1', 7, 'Graded', '101', '2026-01-01', '36:00:00', 1, 1, 'x'),
+          ('s2', 'quiz1', NULL, 'Ungraded', 'external', '', '0:00:00', 0, 0, 'x');
+        INSERT INTO questions VALUES ('quiz1_q1', 'quiz1', 'Short', 10);
+        INSERT INTO rubric_items VALUES
+          ('quiz1_q1_r0', 'quiz1', 'quiz1_q1', 0, 'Correct');
+        INSERT INTO question_scores VALUES
+          ('00123', 'quiz1_q1', 7, 0, '=5 points' || char(10) || 'line two',
+           'TA', NULL);
+        INSERT INTO rubric_items_applied VALUES ('00123', 'quiz1', 'quiz1_q1_r0');
+        INSERT INTO grade_operations
+          (sid, assignment_id, type, priority, parameters, policy)
+        VALUES ('s2', 'quiz1', 'drop', 5, '{"reason": "medical"}', NULL);
+    """)
+
+
+def dump(conn):
+    return {
+        table: sorted(
+            tuple(row) for row in conn.execute(f"SELECT * FROM {table}"))
+        for table in TABLE_ORDER
+    }
+
+
+class WorkbookTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tempdir.name)
+        self.path = self.root / "course.xlsx"
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def course(self):
+        return CourseManager(1, self.path, root=self.root)
+
+    def create(self):
+        with self.course() as cm:
+            populate(cm.db_conn)
+            # one generated drop; s2's drop is a manual operation
+            cm.register_policies([DropPolicy(cm, 'drop', 5, ['00123'], ['quiz1'])])
+            cm.build_grades()
+            return dump(cm.db_conn)
+
+    def edit(self, fn):
+        """Edit the workbook file with openpyxl, as a person in Excel would."""
+        wb = openpyxl.load_workbook(self.path)
+        fn(wb)
+        wb.save(self.path)
+
+    def header(self, ws):
+        return [cell.value for cell in ws[1] if cell.value is not None]
+
+    def test_rejects_sqlite_path(self):
+        with self.assertRaisesRegex(ValueError, "convert_sqlite"):
+            CourseManager(1, self.root / "course.db")
+
+    def test_missing_workbook_starts_empty_and_round_trips(self):
+        expected = self.create()
+
+        wb = openpyxl.load_workbook(self.path)
+        self.assertEqual(wb.sheetnames, list(TABLE_ORDER))
+        cm = self.course()
+        self.assertEqual(dump(cm.db_conn), expected)
+        # values that Excel would otherwise convert stay text
+        [student] = [s for s in cm.get_rows(Student) if s.name == 'S One']
+        self.assertEqual(student.sid, '00123')
+        self.assertEqual(
+            [s.lateness for s in cm.get_rows(Submission) if s.sid == '00123'],
+            ['36:00:00'])
+        cm.close()
+
+    def test_sheets_are_typed_tables_with_notes_and_validation(self):
+        self.create()
+        wb = openpyxl.load_workbook(self.path)
+        ws = wb['students']
+
+        self.assertIn('students', ws.tables)
+        self.assertEqual(ws['A2'].number_format, '@')
+        self.assertIn('primary key', ws['A1'].comment.text)
+        validations = {
+            str(v.sqref): v.formula1 for v in ws.data_validations.dataValidation
+        }
+        status_col = self.header(ws).index('status') + 1
+        status_letter = openpyxl.utils.get_column_letter(status_col)
+        self.assertEqual(
+            validations[f"{status_letter}2:{status_letter}1048576"],
+            '"enrolled,audit,dropped"')
+        self.assertIn('INDIRECT("sections[id]")', validations.values())
+
+    def test_generated_sheet_is_marked_and_protected(self):
+        self.create()
+        wb = openpyxl.load_workbook(self.path)
+        ws = wb['grades']
+
+        self.assertTrue(ws.protection.sheet)
+        self.assertIn(GENERATED_NOTE, ws['A1'].comment.text)
+        ops = wb['grade_operations']
+        policy_col = self.header(ops).index('policy')
+        fonts = {
+            row[policy_col].value: row[0].font.i
+            for row in ops.iter_rows(min_row=2)
+        }
+        self.assertEqual(fonts, {None: False, 'drop': True})
+
+    def test_cell_coercion_and_defaults(self):
+        self.create()
+
+        def change(wb):
+            ws = wb['students']
+            # Excel turned a numeric SID and canvas id into numbers
+            ws.append([4567.0, 3.0, 'Three, S', 'S Three', 's3@example.edu',
+                       None, None, 'enrolled'])
+            grades = wb['grades']
+            excused = self.header(grades).index('excused')
+            grades.cell(row=2, column=excused + 1).value = None
+        self.edit(change)
+
+        cm = self.course()
+        students = {s.sid: s for s in cm.get_rows(Student)}
+        self.assertEqual(students['4567'].canvas_id, 3)
+        self.assertEqual({g.excused for g in cm.get_rows(Grade)}, {0, 1})
+        cm.close()
+
+    def test_errors_name_sheet_and_row(self):
+        self.create()
+
+        def change(wb):
+            ws = wb['students']
+            status = self.header(ws).index('status')
+            ws.cell(row=2, column=status + 1).value = 'graduated'
+            ws.append(['s9', 9, 'Nine, S', 'S Nine', 's9@example.edu',
+                       42, None, 'enrolled'])
+            ws.append(['s8', 'eight', 'Eight, S', 'S Eight', 's8@example.edu',
+                       None, None, 'enrolled'])
+        self.edit(change)
+
+        with self.assertRaises(WorkbookError) as raised:
+            self.course()
+        message = str(raised.exception)
+        self.assertIn("students row 2: CHECK constraint failed", message)
+        self.assertIn("students row 4: section_id=42 not found in sections", message)
+        self.assertIn("students!B5 (canvas_id): expected a whole number", message)
+
+    def test_missing_required_column(self):
+        self.create()
+        self.edit(lambda wb: wb['students'].delete_cols(
+            self.header(wb['students']).index('email') + 1))
+
+        with self.assertRaisesRegex(WorkbookError, "missing required column 'email'"):
+            self.course()
+
+    def test_reordered_and_extra_columns_survive(self):
+        self.create()
+
+        def change(wb):
+            ws = wb['students']
+            del ws.tables['students']
+            # move sid to column J (with a blank gap), add notes in K
+            ws.move_range("A1:A3", cols=9)
+            ws['K1'] = 'notes'
+            for row in range(2, 4):
+                ws.cell(row=row, column=11).value = f"note {ws.cell(row, 10).value}"
+        self.edit(change)
+
+        with self.course() as cm:
+            cm.db_conn.execute("DELETE FROM students WHERE sid = 's2'")
+            cm.db_conn.execute("""
+                INSERT INTO students VALUES
+                  ('s5', 5, 'Five, S', 'S Five', 's5@example.edu',
+                   NULL, NULL, 'enrolled')
+            """)
+            cm.db_conn.execute("UPDATE students SET name = 'Renamed'"
+                               " WHERE sid = '00123'")
+
+        ws = openpyxl.load_workbook(self.path)['students']
+        header = self.header(ws)
+        self.assertEqual(header[-2:], ['sid', 'notes'])
+        rows = [dict(zip(header, [c.value for c in row]))
+                for row in ws.iter_rows(min_row=2)]
+        self.assertEqual(
+            [(r['sid'], r['name'], r['notes']) for r in rows],
+            [('00123', 'Renamed', 'note 00123'), ('s5', 'S Five', None)])
+
+    def test_save_conflicts(self):
+        self.create()
+        cm = self.course()
+        self.edit(lambda wb: None)  # someone saved the file meanwhile
+
+        with self.assertRaises(WorkbookConflictError):
+            cm.save()
+        cm.save(force=True)
+        cm.save()  # the stamp is refreshed after saving
+
+        lock = self.root / "~$course.xlsx"
+        lock.touch()
+        with self.assertRaisesRegex(WorkbookConflictError, "open in Excel"):
+            cm.save()
+        lock.unlink()
+        cm.close()
+        self.assertTrue((self.root / "course.xlsx.bak").exists())
+
+    def test_context_manager_discards_on_error(self):
+        self.create()
+        before = self.path.read_bytes()
+
+        with self.assertRaises(RuntimeError):
+            with self.course() as cm:
+                cm.db_conn.execute("DELETE FROM grades")
+                raise RuntimeError("boom")
+
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_convert_sqlite(self):
+        db_path = self.root / "course.db"
+        old = sqlite3.connect(db_path)
+        old.executescript(V1_SCHEMA.read_text())
+        old.executescript("""
+            INSERT INTO students VALUES
+              ('s1', 1, 'One, S', 'S One', 's1@example.edu', NULL, NULL, 'enrolled');
+            INSERT INTO assignments VALUES ('q1', 1, NULL, 'Quiz 1', 'quiz', 10);
+            INSERT INTO submissions VALUES
+              ('s1', 'q1', 7, 'Graded', 101, '', '0:00:00', 0, 1, '2026-01-01');
+            INSERT INTO grades VALUES ('s1', 'q1', 7, 'kept');
+        """)
+        old.commit()
+        old.close()
+        original = db_path.read_bytes()
+
+        convert_sqlite(db_path, self.path)
+
+        self.assertEqual(db_path.read_bytes(), original)
+        cm = self.course()
+        self.assertEqual(
+            cm.get_rows(Grade), [Grade('s1', 'q1', 7.0, 'kept', 0)])
+        self.assertEqual(cm.get_rows(Submission)[0].submission_id, '101')
+        cm.close()
+        with self.assertRaises(FileExistsError):
+            convert_sqlite(db_path, self.path)
+
+
+if __name__ == '__main__':
+    unittest.main()

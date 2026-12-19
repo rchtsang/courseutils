@@ -18,6 +18,7 @@ from .models import (
     TABLE_NAMES,
 )
 from .policy import GradeContext, GradeState, Policy, question_breakdown
+from .workbook import CourseWorkbook
 
 if TYPE_CHECKING:
     from .canvas import CanvasManager
@@ -33,30 +34,69 @@ class CourseManager:
     def __init__(
         self,
         course_id: int,
-        db_path: Path,
+        path: Path,
         root: Path|None = None,
         grading_path: Path|None = None,
     ):
         """
-        Open a course database without contacting remote services.
+        Load a course workbook without contacting remote services.
+
+        The workbook is read into an in-memory SQLite database
+        (``db_conn``). Changes are written back by :meth:`save`, or when a
+        ``with CourseManager(...) as cm:`` block exits without an error.
+        A missing workbook starts empty and is created on the first save.
 
         Canvas and Gradescope managers are initialized only when their
         corresponding properties are accessed.
 
         :param course_id:     Canvas course identifier
-        :param db_path:       local SQLite database path
+        :param path:          course workbook (``.xlsx``)
         :param root:          base path for course files
         :param grading_path:  Gradescope export directory
         """
+        path = Path(path)
+        if path.suffix.lower() != ".xlsx":
+            hint = (
+                "; convert an existing sqlite database once with "
+                "courseutils.workbook.convert_sqlite(db_path, xlsx_path)"
+                if path.suffix.lower() in {".db", ".sqlite", ".sqlite3"} else ""
+            )
+            raise ValueError(f"course data must be an .xlsx workbook: {path}{hint}")
         self.course_id = course_id
-        self.db_path = db_path
+        self.path = path
         self.root = Path.cwd() if not root else root
         self.grading_path = grading_path if grading_path \
             else self.root / "exports"
-        self.db_conn = db.open_db(self.db_path)
+        self.workbook = CourseWorkbook.load(self.path)
+        self.db_conn = self.workbook.conn
         self._canvas = None
         self._gradescope = None
         self._policies: list[Policy] = []
+
+    def save(self, force: bool = False):
+        """
+        Write the course data back to the workbook.
+
+        The previous file is kept as ``<name>.bak``.
+
+        :param force:  save even if the workbook changed on disk since it was
+                       loaded or last saved, or appears to be open in Excel
+        """
+        self.workbook.save(force=force)
+
+    def close(self):
+        """Discard unsaved changes and close the in-memory database."""
+        self.workbook.close()
+
+    def __enter__(self) -> "CourseManager":
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            if exc_type is None:
+                self.save()
+        finally:
+            self.close()
 
     @property
     def canvas(self) -> "CanvasManager":

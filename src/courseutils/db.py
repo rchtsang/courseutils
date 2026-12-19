@@ -95,7 +95,7 @@ def _migrate(db_conn: sql.Connection):
         raise RuntimeError(
             f"database has unknown schema version {version}; cannot migrate")
     # foreign_keys cannot change inside a transaction; it is turned back on
-    # by the schema script that open_db runs afterwards
+    # by the schema script that open_sqlite_copy runs afterwards
     db_conn.execute("PRAGMA foreign_keys = OFF")
     db_conn.execute("BEGIN")
     try:
@@ -114,34 +114,56 @@ def _migrate(db_conn: sql.Connection):
     db_conn.execute("COMMIT")
 
 
-def open_db(path: Path|str) -> sql.Connection:
-    """
-    Open a database connection.
+def _schema_script() -> str:
+    with open(DB_SCHEMA_PATH, 'r') as f:
+        return f.read()
 
-    Creates a new database at path if necessary, and migrates an existing
-    database to the current schema version.
+
+def create_db() -> sql.Connection:
+    """
+    Create an empty in-memory database with the current schema.
+
+    Course data is stored in an xlsx workbook (see
+    :mod:`courseutils.workbook`), which is loaded into a database created
+    here.
+
+    :returns:   sqlite3.Connection with ``row_factory = sqlite3.Row``
+    """
+    db_conn = sql.connect(":memory:")
+    db_conn.row_factory = sql.Row
+    db_conn.executescript(_schema_script())
+    db_conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    return db_conn
+
+
+def open_sqlite_copy(path: Path|str) -> sql.Connection:
+    """
+    Copy a legacy on-disk sqlite database into memory and migrate the copy.
+
+    The file at ``path`` is only read, never modified. Used to convert
+    databases from courseutils < 0.4 into workbooks.
 
     :param      path:       path to the sqlite database file
-    :returns:   sqlite3.Connection
+    :returns:   in-memory sqlite3.Connection at the current schema version
     """
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    with open(DB_SCHEMA_PATH, 'r') as f:
-        schema = f.read()
-
-    db_conn = sql.connect(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"database not found: {path}")
+    source = sql.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        db_conn = sql.connect(":memory:")
+        source.backup(db_conn)
+    finally:
+        source.close()
     db_conn.row_factory = sql.Row
 
     existing = db_conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grades'"
     ).fetchone()
-    if existing:
-        _migrate(db_conn)
-    db_conn.executescript(schema)
     if not existing:
-        db_conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-
+        raise ValueError(f"not a courseutils database: {path}")
+    _migrate(db_conn)
+    db_conn.executescript(_schema_script())
     return db_conn
 
 

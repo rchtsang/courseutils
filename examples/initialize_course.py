@@ -4,7 +4,7 @@
 ``grade-weights`` values are fractions and are converted to Canvas percentages.
 Run with:
     CANVAS_TOKEN=... uv run python examples/initialize_course.py \
-        COURSE_ID course.db examples/assignments.toml
+        COURSE_ID course.xlsx examples/assignments.toml
 """
 
 import argparse
@@ -58,14 +58,14 @@ def create_assignments(cm: CourseManager, config: dict) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("course_id", type=int)
-    parser.add_argument("database_path", type=Path)
+    parser.add_argument("workbook_path", type=Path)
     parser.add_argument("assignments_toml", type=Path)
     args = parser.parse_args()
 
-    cm = CourseManager(args.course_id, args.database_path)
     with args.assignments_toml.open("rb") as file:
         config = tomllib.load(file)
 
-    create_assignments(cm, config)
-    configure_policies(cm)
-    cm.db_conn.commit()
+    # saves the workbook when the block finishes without an error
+    with CourseManager(args.course_id, args.workbook_path) as cm:
+        create_assignments(cm, config)
+        configure_policies(cm)

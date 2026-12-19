@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from courseutils.db import SCHEMA_VERSION, open_db
+from courseutils.db import SCHEMA_VERSION, open_sqlite_copy
 
 
 V1_SCHEMA = Path(__file__).parent / "fixtures" / "schema_v1.sql"
@@ -38,8 +38,11 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(old.execute("PRAGMA user_version").fetchone()[0], 1)
         old.close()
 
-        db_conn = open_db(self.path)
+        original = self.path.read_bytes()
+        db_conn = open_sqlite_copy(self.path)
 
+        # the legacy file is only read
+        self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(
             db_conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         self.assertEqual(
@@ -76,19 +79,17 @@ class MigrationTests(unittest.TestCase):
                 "INSERT INTO grades (sid, assignment_id) VALUES ('x', 'y')")
         db_conn.close()
 
-        # reopening is a no-op
-        db_conn = open_db(self.path)
-        self.assertEqual(self.columns(db_conn, 'grades').count('excused'), 1)
-        db_conn.close()
-
     def test_migrated_database_reopened_by_older_version(self):
-        open_db(self.path).close()
-        # an older courseutils resets user_version to 1 on open
+        # courseutils 0.2-0.3 migrated in place, and older versions reset
+        # user_version to 1 on open, leaving a v3 database marked as v1
         old = sqlite3.connect(self.path)
         old.executescript(V1_SCHEMA.read_text())
+        old.execute(
+            "ALTER TABLE grades ADD COLUMN excused INTEGER NOT NULL DEFAULT 0")
+        old.commit()
         old.close()
 
-        db_conn = open_db(self.path)
+        db_conn = open_sqlite_copy(self.path)
 
         self.assertEqual(
             db_conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)

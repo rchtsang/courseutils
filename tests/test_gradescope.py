@@ -32,7 +32,7 @@ class GradescopeImportTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
         root = Path(self.tempdir.name)
-        self.course = CourseManager(1, root / "course.db", root=root)
+        self.course = CourseManager(1, root / "course.xlsx", root=root)
         (root / "exports").mkdir()
         self.course.db_conn.executemany("""
             INSERT INTO students

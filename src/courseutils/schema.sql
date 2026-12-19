@@ -1,5 +1,5 @@
 PRAGMA foreign_keys = ON;
--- user_version is managed by courseutils.db.open_db (see db.MIGRATIONS)
+-- user_version is set by courseutils.db (see db.SCHEMA_VERSION, db.MIGRATIONS)
 
 -- canvas course sections
 CREATE TABLE IF NOT EXISTS sections (

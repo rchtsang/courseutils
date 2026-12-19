@@ -1,12 +1,14 @@
 # courseutils HOWTO
 
 A term's workflow, step by step. Each stage lists the command, what it does,
-and what the database (`course.db`) and course directory should contain
-afterwards.
+and what the course workbook (`course.xlsx`) and course directory should
+contain afterwards.
 
-> **Commits are manual.** Except for schema setup in `open_db`, nothing calls
-> `commit()` for you. End every session with `cm.db_conn.commit()`, or the
-> changes are lost when the connection closes.
+> **Saving.** `CourseManager` reads the workbook into an in-memory SQLite
+> database (`cm.db_conn`). Nothing reaches the file until it is saved:
+> either call `cm.save()`, or use `with CourseManager(...) as cm:`, which
+> saves when the block ends without an error and discards the changes if
+> it raises. The examples below call `cm.save()` after each step.
 
 ## 0. Setup
 
@@ -18,39 +20,53 @@ export CANVAS_TOKEN=...        # read when cm.canvas is first used
 Canvas is always `https://sit.instructure.com`. The token only has to be set
 before the first `cm.canvas` access.
 
-**State:** no database yet.
+**State:** no workbook yet.
 
 ```
 course/
 └── (empty)
 ```
 
-## 1. Open the course database
+## 1. Open the course workbook
 
 ```python
 from pathlib import Path
 from courseutils import CourseManager
 
-cm = CourseManager(COURSE_ID, Path("course.db"), root=Path("."))
+cm = CourseManager(COURSE_ID, Path("course.xlsx"), root=Path("."))
+cm.save()
 ```
 
-- Creates `course.db` with every table empty, at schema version 2.
-- Opening an older (v1) database upgrades it in place and keeps its data.
+- A missing workbook starts empty. `cm.save()` creates it, with one sheet
+  per table (see [Working in Excel](#working-in-excel)).
 - Canvas and Gradescope aren't contacted yet. `cm.canvas` and
   `cm.gradescope` connect on first use.
 - Gradescope exports are read from `root / "exports"` by default. Pass
   `grading_path=...` to change this.
 
-**State:** all tables empty; `PRAGMA user_version` = 2.
+**State:** every table sheet is empty apart from its header row.
 
 ```
 course/
-└── course.db
+└── course.xlsx
 ```
+
+### Converting a course.db from courseutils < 0.4
+
+Older versions kept the data in a sqlite file. Convert it once:
+
+```python
+from courseutils.workbook import convert_sqlite
+convert_sqlite("course.db", "course.xlsx")
+```
+
+`course.db` is only read, never changed. Older databases are upgraded in the
+copy as they are converted.
 
 ## 2. Define sections
 
-No helper exists yet, so insert sections directly. `id` must be the Canvas
+No helper exists yet, so type them into the `sections` and `lab_sections`
+sheets in Excel, or insert them in Python. `id` must be the Canvas
 section ID. `name` must match Canvas's section name, e.g.
 `2026F CPE 487-A`. A section suffix containing `L` (e.g. `-LA`) goes in
 `lab_sections`.
@@ -64,7 +80,7 @@ cm.db_conn.executemany(
     "INSERT INTO lab_sections (id, name, time, location) VALUES (?, ?, ?, ?)",
     [(41002, "2026F CPE 487-LA", "F 13:00", "Burchard 212")],
 )
-cm.db_conn.commit()
+cm.save()
 ```
 
 **State:** `sections` and `lab_sections` are filled in; everything else is
@@ -74,7 +90,7 @@ empty.
 
 ```python
 cm.canvas.pull_students()
-cm.db_conn.commit()
+cm.save()
 ```
 
 - The first `cm.canvas` access turns on weighted assignment groups for the
@@ -105,7 +121,7 @@ quiz = 0.1
 ```
 
 ```sh
-uv run python examples/initialize_course.py COURSE_ID course.db examples/assignments.toml
+uv run python examples/initialize_course.py COURSE_ID course.xlsx examples/assignments.toml
 ```
 
 - For each `grade-weights` entry, the script creates a Canvas assignment
@@ -114,7 +130,7 @@ uv run python examples/initialize_course.py COURSE_ID course.db examples/assignm
   (`deadline` → `due_at`, `late` → `lock_at`).
 - For assignments that already exist, it only updates `gradescope_id`, so
   re-running is safe.
-- It commits when done.
+- It saves the workbook when done.
 
 The keys in `[assignments]` (e.g. `hw0`) are **local assignment IDs**: the
 same IDs used in export filenames and policies. `type` must be one of
@@ -142,7 +158,7 @@ Download from Gradescope and name the files with the local assignment ID:
 
 ```
 course/
-├── course.db
+├── course.xlsx
 └── exports/
     ├── scores-hw0.csv
     └── evaluations-hw0/
@@ -152,7 +168,7 @@ course/
 
 ```python
 skipped = cm.gradescope.load_assignment_data("hw0")
-cm.db_conn.commit()
+cm.save()
 ```
 
 - **Tables filled in:**
@@ -230,7 +246,7 @@ students/assignments) and `AdjustmentPolicy` (`Adjustment(points=...)` or
 ```python
 # excuse a quiz (handled by the DropPolicy at priority 5)
 cm.add_operation("12345678", "quiz2", "drop", 5, {"reason": "medical"})
-cm.db_conn.commit()
+cm.save()
 ```
 
 - Adds a `grade_operations` row with `policy = NULL`.
@@ -247,7 +263,7 @@ cm.db_conn.commit()
 
 ```python
 cm.build_grades()
-cm.db_conn.commit()
+cm.save()
 ```
 
 1. Deletes all policy-generated operations and regenerates them from the
@@ -308,19 +324,70 @@ cm.canvas.upload_grades("quiz1", include_comments=False)
 - It waits for Canvas to finish, and raises if the upload fails or takes
   longer than `timeout` (600 s).
 
-**State:** the local database is unchanged; Canvas now matches `grades` for
-that assignment.
+**State:** the workbook is unchanged; Canvas now matches `grades` for that
+assignment.
 
 ## Typical weekly loop
 
+Close the workbook in Excel first: saving refuses while Excel has it open.
+
 ```python
-cm = CourseManager(COURSE_ID, Path("course.db"))
-configure_policies(cm)
-cm.canvas.pull_students()
-for aid in ("hw3", "quiz3"):
-    cm.gradescope.load_assignment_data(aid)
-cm.build_grades()
-cm.db_conn.commit()
-for aid in ("hw3", "quiz3"):
-    cm.canvas.upload_grades(aid, include_comments=False)
+with CourseManager(COURSE_ID, Path("course.xlsx")) as cm:
+    configure_policies(cm)
+    cm.canvas.pull_students()
+    for aid in ("hw3", "quiz3"):
+        cm.gradescope.load_assignment_data(aid)
+    cm.build_grades()
+    for aid in ("hw3", "quiz3"):
+        cm.canvas.upload_grades(aid, include_comments=False)
+# saved here, unless something above raised
 ```
+
+## Working in Excel
+
+The workbook can be edited by hand between sessions. Each table is a sheet
+holding an Excel table with the column names in the first row.
+
+- **Checked on load.** xlsx cannot enforce column types, so the workbook
+  only guides entry. Text columns are formatted as text, so SIDs like
+  `00123` stay text. Numeric columns accept only numbers. Enum and
+  foreign-key columns have dropdowns, and every header has a note giving
+  its type and rules. Validation only checks typed values: pasted values
+  are checked when courseutils next loads the workbook. Any problem stops
+  the load, with a message naming the sheet and row.
+- **Blank cells** are NULL. In a required text column they are an empty
+  string.
+- **Columns** can be reordered. Columns you add (e.g. `notes` on
+  `students`) are kept, and stay attached to their row by primary key. Row
+  order is kept too; new rows are added at the bottom.
+- **Generated data:**
+  - `grades` is rebuilt by `build_grades`. It has a grey tab, is protected
+    (unprotected only on purpose, no password) and must not be edited.
+  - In `grade_operations`, rows with a `policy` (grey italics) are
+    regenerated. Add or edit only rows without one.
+- **Formulas** aren't allowed in table columns. In columns you add, they
+  are kept as written.
+- **Saving:**
+  - `cm.save()` refuses if the file changed since it was loaded (e.g. you
+    saved it in Excel meanwhile), or Excel has it open. `cm.save(force=True)`
+    overrides.
+  - The previous file is kept as `course.xlsx.bak`.
+- Loading and saving take a few seconds for a full term.
+
+### What a save keeps
+
+A save rewrites the **whole workbook** with openpyxl, not just the table
+sheets. Anything openpyxl can't read is dropped from every sheet,
+including sheets you add.
+
+| Kept | Lost or changed |
+|------|-----------------|
+| Every sheet, with its values and formulas | Shapes, text boxes, form controls, slicers, sparklines |
+| Conditional formatting and data validation | Newer Excel features saved as extensions (openpyxl warns about these on load) |
+| Named ranges, cell notes, Excel tables | Images, unless Pillow is installed (it isn't a dependency) |
+| Charts, though Excel-made charts are rebuilt and some styling may change | Threaded comments become plain notes |
+
+If something is lost, restore it from `course.xlsx.bak` (which holds only
+the previous save). To be safe, keep charts, pictures and dashboards in a
+separate workbook that refers to `course.xlsx`; courseutils never touches
+that file.

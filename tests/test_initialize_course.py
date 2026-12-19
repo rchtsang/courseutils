@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-from courseutils.db import open_db
+from courseutils.db import create_db
 
 
 EXAMPLES_DIR = Path(__file__).parent.parent / "examples"
@@ -79,7 +79,7 @@ class FakeCourseManager:
 class InitializeCourseTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
-        self.db_conn = open_db(Path(self.tempdir.name) / "course.db")
+        self.db_conn = create_db()
         self.cm = FakeCourseManager(self.db_conn)
         self.config = {
             "assignments": {

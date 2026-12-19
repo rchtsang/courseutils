@@ -44,7 +44,7 @@ class ScoreScalePolicy(Policy):
 class PolicyPipelineTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
-        self.course = CourseManager(1, Path(self.tempdir.name) / "course.db")
+        self.course = CourseManager(1, Path(self.tempdir.name) / "course.xlsx")
         self.course.db_conn.execute("""
             INSERT INTO students
               (sid, canvas_id, sortable_name, name, email, section_id,
@@ -253,7 +253,7 @@ class QuizPolicyTests(unittest.TestCase):
 
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
-        self.course = CourseManager(1, Path(self.tempdir.name) / "course.db")
+        self.course = CourseManager(1, Path(self.tempdir.name) / "course.xlsx")
         db = self.course.db_conn
         db.executemany("""
             INSERT INTO students

@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from courseutils.canvas import CanvasManager
-from courseutils.db import open_db
+from courseutils.db import create_db
 
 
 class FakeAssignment:
@@ -87,7 +87,7 @@ class FakeCanvasApi:
 class DeleteAssignmentTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
-        self.db_conn = open_db(Path(self.tempdir.name) / "course.db")
+        self.db_conn = create_db()
         self.db_conn.execute("""
             INSERT INTO assignments
               (id, canvas_id, gradescope_id, title, type, max_points)
@@ -129,7 +129,7 @@ class DeleteAssignmentTests(unittest.TestCase):
 class GradescopeAssignmentIdTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
-        self.db_conn = open_db(Path(self.tempdir.name) / "course.db")
+        self.db_conn = create_db()
 
     def tearDown(self):
         self.db_conn.close()
@@ -151,7 +151,7 @@ class GradescopeAssignmentIdTests(unittest.TestCase):
 class AssignmentGroupTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
-        self.db_conn = open_db(Path(self.tempdir.name) / "course.db")
+        self.db_conn = create_db()
         self.canvas = CanvasManager.__new__(CanvasManager)
         self.canvas.db_conn = self.db_conn
         self.canvas.course = FakeAssignmentGroupCreator()
@@ -242,7 +242,7 @@ class FakeUploadAssignment:
 class UploadGradesTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
-        self.db_conn = open_db(Path(self.tempdir.name) / "course.db")
+        self.db_conn = create_db()
         self.db_conn.executemany("""
             INSERT INTO students
               (sid, canvas_id, sortable_name, name, email, section_id,
@@ -335,7 +335,7 @@ def enrollment(section_id, type='StudentEnrollment'):
 class PullStudentsTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
-        self.db_conn = open_db(Path(self.tempdir.name) / "course.db")
+        self.db_conn = create_db()
         self.db_conn.execute(
             "INSERT INTO sections VALUES (10, '2026F CPE 487-A', 'MW', 'B1')")
         self.db_conn.execute(
