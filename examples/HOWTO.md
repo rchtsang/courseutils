@@ -55,13 +55,16 @@ course/
 
 Older versions kept the data in a sqlite file. Convert it once:
 
-```python
-from courseutils.workbook import convert_sqlite
-convert_sqlite("course.db", "course.xlsx")
+```sh
+uv run python examples/migrate_sqlite.py course.db course.xlsx --check-grades
 ```
 
-`course.db` is only read, never changed. Older databases are upgraded in the
-copy as they are converted.
+- `course.db` is only read, never changed. Older databases are upgraded in
+  the copy as they are converted.
+- The script checks every table against the database. With
+  `--check-grades`, it also rebuilds grades with `policies.py` and lists
+  any that differ, without saving.
+- The top of `migrate_sqlite.py` lists the changes your own scripts need.
 
 ## 2. Define sections
 
