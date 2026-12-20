@@ -6,7 +6,7 @@ from pathlib import Path
 DB_SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 
 # Current schema version. ``schema.sql`` always describes this version.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 def _columns(db_conn: sql.Connection, table: str) -> set[str]:
     return {row[1] for row in db_conn.execute(f"PRAGMA table_info({table})")}
@@ -78,11 +78,17 @@ def _migrate_v3(db_conn: sql.Connection):
     """)
 
 
+def _migrate_v4(db_conn: sql.Connection):
+    """Allow group submissions: members share one ``submission_id``."""
+    db_conn.execute("DROP INDEX IF EXISTS unique_submission_id")
+
+
 # Idempotent functions upgrading an existing database *to* each version.
 # Databases created before migrations existed are at version 1.
 MIGRATIONS: dict[int, Callable[[sql.Connection], None]] = {
     2: _migrate_v2,
     3: _migrate_v3,
+    4: _migrate_v4,
 }
 
 

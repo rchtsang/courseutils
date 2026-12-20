@@ -122,6 +122,23 @@ class GradescopeImportTests(unittest.TestCase):
             [('s1', 'external'), ('s2', 'external')],
         )
 
+    def test_group_submission_shares_submission_id(self):
+        exports = Path(self.tempdir.name) / "exports"
+        rows = [
+            [name, sid, f"{sid}@example.edu", "", "4", "4", "5", "Graded",
+             "555", "2026-01-01 10:00:00 -0500", "0:00:00", "1", "1"]
+            for name, sid in (("S One", "s1"), ("S Two", "s2"))
+        ]
+        write_csv(exports / "scores-quiz1.csv", SCORES_HEADER, rows)
+
+        self.load()
+        self.load()  # re-importing (e.g. after a regrade) updates in place
+
+        self.assertEqual(
+            sorted((s.sid, s.submission_id) for s in self.course.get_rows(Submission)),
+            [('s1', '555'), ('s2', '555')],
+        )
+
     def test_rows_shorter_than_header(self):
         exports = Path(self.tempdir.name) / "exports"
         write_csv(exports / "scores-quiz1.csv", SCORES_HEADER, [

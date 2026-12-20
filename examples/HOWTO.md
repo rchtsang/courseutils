@@ -211,8 +211,8 @@ Ada Lovelace,12345678,ada@example.edu,4,5,9,10,Graded,external,,,,
   evaluation export).
 
 `submissions.submission_id` is stored as text: a Gradescope ID, or
-`external`. Several external rows can share the value; real Gradescope IDs
-must be unique.
+`external`. It doesn't have to be unique: group members share their group's
+Gradescope ID, and any number of rows can be `external`.
 
 ## 6. Configure grading policies
 

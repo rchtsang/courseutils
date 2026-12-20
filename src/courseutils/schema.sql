@@ -83,10 +83,8 @@ CREATE TABLE IF NOT EXISTS submissions (
     ON UPDATE CASCADE
     ON DELETE CASCADE
 );
--- enforce uniqueness on Gradescope submission_ids
-CREATE UNIQUE INDEX IF NOT EXISTS unique_submission_id
-  ON submissions (submission_id)
-  WHERE submission_id IS NOT NULL AND submission_id != 'external';
+-- submission_id is not unique: members of a Gradescope group submission
+-- share one ID, and data from elsewhere uses 'external'
 
 -- final assignment grades after processing submissions
 CREATE TABLE IF NOT EXISTS grades (

@@ -59,7 +59,7 @@ class MigrationTests(unittest.TestCase):
             db_conn.execute("SELECT submission_id FROM submissions").fetchone()[0],
             '101',
         )
-        # external submissions are exempt from the uniqueness constraint
+        # submission IDs need not be unique (external data, group submissions)
         db_conn.executescript("""
             INSERT INTO students VALUES
               ('s2', 2, 'Two, S', 'S Two', 's2@example.edu', NULL, NULL, 'enrolled'),
@@ -68,10 +68,11 @@ class MigrationTests(unittest.TestCase):
               ('s2', 'q1', 5, 'Graded', 'external', '', '0:00:00', 0, 1, ''),
               ('s3', 'q1', 6, 'Graded', 'external', '', '0:00:00', 0, 1, '');
         """)
-        with self.assertRaises(sqlite3.IntegrityError):
-            db_conn.execute("""
-                UPDATE submissions SET submission_id = '101' WHERE sid = 's2'
-            """)
+        db_conn.execute(
+            "UPDATE submissions SET submission_id = '101' WHERE sid = 's2'")
+        self.assertIsNone(db_conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'unique_submission_id'"
+        ).fetchone())
         # foreign keys are enforced again after migrating
         self.assertEqual(db_conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
         with self.assertRaises(sqlite3.IntegrityError):
