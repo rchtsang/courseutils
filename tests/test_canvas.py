@@ -293,6 +293,32 @@ class UploadGradesTests(unittest.TestCase):
             2: {'excuse': True, 'text_comment': 'Dropped (medical)'},
         })
 
+    def test_upload_skips_students_not_enrolled(self):
+        self.db_conn.executemany("""
+            INSERT INTO students
+              (sid, canvas_id, sortable_name, name, email, section_id,
+               lab_section_id, status)
+            VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)
+        """, [
+            ('s4', 4, 'S4', 'S4', 's4@example.edu', 'dropped'),
+            ('s5', 5, 'S5', 'S5', 's5@example.edu', 'audit'),
+        ])
+        self.db_conn.executemany("""
+            INSERT INTO submissions
+              (sid, assignment_id, total_score, status, submission_id,
+               submission_time, lateness, view_count, submission_count,
+               last_updated)
+            VALUES (?, 'quiz1', 7, 'Graded', NULL, '', '', 0, 1, '')
+        """, [('s4',), ('s5',)])
+        self.db_conn.executemany("""
+            INSERT INTO grades (sid, assignment_id, score, comments, excused)
+            VALUES (?, 'quiz1', 7, NULL, 0)
+        """, [('s4',), ('s5',)])
+
+        grade_data = self.upload(FakeProgress(['completed']))
+
+        self.assertEqual(sorted(grade_data), [1, 2])
+
     def test_upload_raises_on_failed_progress(self):
         with self.assertRaises(RuntimeError):
             self.upload(FakeProgress(['running', 'failed'], message='boom'))

@@ -164,6 +164,8 @@ class CanvasManager:
         """
         Uploads grades from database to canvas
 
+        Only students with status 'enrolled' are uploaded: Canvas rejects the
+        whole request if it names a student who is no longer in the course.
         Excused grades are uploaded as excused. Grades with no score (e.g.
         ungraded submissions) are skipped so existing Canvas grades are not
         cleared.
@@ -184,7 +186,7 @@ class CanvasManager:
             FROM students s
             JOIN grades g
             ON s.sid = g.sid
-            WHERE g.assignment_id = ?
+            WHERE g.assignment_id = ? AND s.status = 'enrolled'
         """
         grade_data = {}
         for r in self.db_conn.execute(grades_cmd, (assignment_id,)).fetchall():
