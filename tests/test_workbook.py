@@ -156,6 +156,28 @@ class WorkbookTests(unittest.TestCase):
         self.assertEqual({g.excused for g in cm.get_rows(Grade)}, {0, 1})
         cm.close()
 
+    def test_real_values_are_rounded_to_hundredths(self):
+        with self.course() as cm:
+            populate(cm.db_conn)
+            # float noise from policy arithmetic, and a value typed with
+            # more precision
+            cm.db_conn.execute(
+                "UPDATE submissions SET total_score = 101.49999999999999")
+            cm.db_conn.execute(
+                "UPDATE assignment_groups SET weight = 33.3333")
+            cm.register_policies([DropPolicy(cm, 'drop', 5)])
+            cm.build_grades()
+            self.assertEqual(
+                {g.score for g in cm.get_rows(Grade)}, {101.5})
+
+        cm = self.course()
+        self.assertEqual(
+            {s.total_score for s in cm.get_rows(Submission)}, {101.5})
+        self.assertEqual(
+            cm.db_conn.execute(
+                "SELECT weight FROM assignment_groups").fetchone()[0], 33.33)
+        cm.close()
+
     def test_errors_name_sheet_and_row(self):
         self.create()
 
@@ -255,7 +277,7 @@ class WorkbookTests(unittest.TestCase):
             INSERT INTO assignments VALUES ('q1', 1, NULL, 'Quiz 1', 'quiz', 10);
             INSERT INTO submissions VALUES
               ('s1', 'q1', 7, 'Graded', 101, '', '0:00:00', 0, 1, '2026-01-01');
-            INSERT INTO grades VALUES ('s1', 'q1', 7, 'kept');
+            INSERT INTO grades VALUES ('s1', 'q1', 39.209999999999994, 'kept');
         """)
         old.commit()
         old.close()
@@ -266,7 +288,7 @@ class WorkbookTests(unittest.TestCase):
         self.assertEqual(db_path.read_bytes(), original)
         cm = self.course()
         self.assertEqual(
-            cm.get_rows(Grade), [Grade('s1', 'q1', 7.0, 'kept', 0)])
+            cm.get_rows(Grade), [Grade('s1', 'q1', 39.21, 'kept', 0)])
         self.assertEqual(cm.get_rows(Submission)[0].submission_id, '101')
         cm.close()
         with self.assertRaises(FileExistsError):

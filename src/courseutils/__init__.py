@@ -207,6 +207,7 @@ class CourseManager:
 
         Initial scores come from ``submissions.total_score``. Missing
         submissions start at 0 and ungraded submissions start as ``None``.
+        Final scores are rounded to hundredths (``db.REAL_DECIMALS``).
         """
         policies_by_id = {policy.id: policy for policy in self._policies}
         policies_by_type: dict[str, Policy] = {}
@@ -353,7 +354,7 @@ class CourseManager:
                 grades.append(Grade(
                     sid=sid,
                     assignment_id=assignment_id,
-                    score=grade.score,
+                    score=db.round_real(grade.score),
                     comments='\n'.join(grade.comments) or None,
                     excused=int(grade.excused),
                 ))

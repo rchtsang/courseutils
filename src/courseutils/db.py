@@ -8,6 +8,17 @@ DB_SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 # Current schema version. ``schema.sql`` always describes this version.
 SCHEMA_VERSION = 4
 
+# REAL values (scores, points, weights) are kept to this many decimals.
+# Arithmetic leaves float noise (e.g. 101.49999999999999), and xlsx
+# stores numbers with 16 significant digits, so unrounded values would not
+# survive a save exactly.
+REAL_DECIMALS = 2
+
+
+def round_real(value: float | None) -> float | None:
+    """Round a REAL value to :data:`REAL_DECIMALS` places (None stays None)."""
+    return None if value is None else round(value, REAL_DECIMALS)
+
 def _columns(db_conn: sql.Connection, table: str) -> set[str]:
     return {row[1] for row in db_conn.execute(f"PRAGMA table_info({table})")}
 

@@ -360,6 +360,9 @@ holding an Excel table with the column names in the first row.
   the load, with a message naming the sheet and row.
 - **Blank cells** are NULL. In a required text column they are an empty
   string.
+- **Decimal numbers** (scores, points, weights) are rounded to hundredths
+  when loaded, built and saved, so `101.49999999999999` is stored as
+  `101.5`.
 - **Columns** can be reordered. Columns you add (e.g. `notes` on
   `students`) are kept, and stay attached to their row by primary key. Row
   order is kept too; new rows are added at the bottom.

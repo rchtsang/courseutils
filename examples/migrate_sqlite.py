@@ -7,9 +7,11 @@ Run with courseutils 0.4 installed, from the course directory:
 
 1. Converts the database. ``course.db`` is only read, never modified, and
    older schemas are upgraded in the copy.
-2. Checks every table in the new workbook against the database. Empty
-   strings in optional text columns become NULL (a blank cell can't hold
-   an empty string); nothing in courseutils treats the two differently.
+2. Checks every table in the new workbook against the database. Two
+   changes are expected and ignored: empty strings in optional text columns
+   become NULL (a blank cell can't hold an empty string; nothing in
+   courseutils treats the two differently), and REAL values such as scores
+   are rounded to hundredths (e.g. 101.49999999999999 becomes 101.5).
 3. With ``--check-grades``, rebuilds grades from the workbook with the
    policies in ``policies.py`` and lists grades that differ from the ones
    last built with the old version. Nothing is saved by this step.
@@ -40,10 +42,19 @@ from courseutils import CourseManager, db
 from courseutils.workbook import TABLE_ORDER, convert_sqlite
 
 
+def normalize(value):
+    """Compare as the workbook stores values: '' is NULL, REALs are rounded."""
+    if value == "":
+        return None
+    if isinstance(value, float):
+        return db.round_real(value)
+    return value
+
+
 def rows(conn, table: str) -> list[tuple]:
-    """All rows of a table, sorted, with '' treated as NULL."""
+    """All rows of a table, sorted and normalized."""
     return sorted(
-        tuple(None if value == "" else value for value in row)
+        tuple(normalize(value) for value in row)
         for row in conn.execute(f"SELECT * FROM {table}")
     )
 
@@ -72,7 +83,8 @@ def check_grades(old, cm: CourseManager) -> bool:
     columns = "sid, assignment_id, score, excused"
     query = f"SELECT {columns} FROM grades"
     before = {
-        (row["sid"], row["assignment_id"]): (row["score"], row["excused"])
+        (row["sid"], row["assignment_id"]):
+            (db.round_real(row["score"]), row["excused"])
         for row in old.execute(query)
     }
     after = {

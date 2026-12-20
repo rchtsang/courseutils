@@ -206,7 +206,8 @@ def coerce(value, column_type: str):
     """
     Convert a cell value to the Python value stored for a column type.
 
-    Blank cells and empty strings become None. Raises ValueError for
+    Blank cells and empty strings become None, and REAL values are rounded
+    to :data:`courseutils.db.REAL_DECIMALS` places. Raises ValueError for
     values that cannot be represented.
     """
     if value is None or value == "":
@@ -244,10 +245,10 @@ def coerce(value, column_type: str):
         if isinstance(value, bool):
             raise ValueError(f"expected a number, found boolean {value}")
         if isinstance(value, (int, float)):
-            return float(value)
+            return db.round_real(float(value))
         if isinstance(value, str):
             try:
-                return float(value.strip())
+                return db.round_real(float(value.strip()))
             except ValueError:
                 pass
         raise ValueError(f"expected a number, found {value!r}")
@@ -632,6 +633,8 @@ def _write_sheet(
                         f"{name}!{cell.coordinate} ({colname}): text longer "
                         f"than Excel's {EXCEL_MAX_CELL_TEXT} characters")
                     value = None
+                if types[colname] == "REAL" and isinstance(value, (int, float)):
+                    value = db.round_real(value)
                 cell.value = value
                 if isinstance(value, str):
                     # never interpret text such as "=5 points" as a formula
