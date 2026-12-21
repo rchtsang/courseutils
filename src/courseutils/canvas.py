@@ -168,7 +168,7 @@ class CanvasManager:
         whole request if it names a student who is no longer in the course.
         Excused grades are uploaded as excused. Grades with no score (e.g.
         ungraded submissions) are skipped so existing Canvas grades are not
-        cleared.
+        cleared. The Canvas assignment must be published.
 
         :param      assignment_id:      the assignment id
         :type       assignment_id:      str
@@ -206,6 +206,13 @@ class CanvasManager:
 
         canvas_id = int(res['canvas_id'])
         assignment = self.course.get_assignment(canvas_id)
+        if not assignment.published:
+            # canvas answers an unpublished assignment with a generic
+            # "user not authorized to perform that action"
+            raise RuntimeError(
+                f"canvas assignment for {assignment_id} ({canvas_id}) is not "
+                "published; publish it before uploading grades"
+            )
 
         progress = assignment.submissions_bulk_update(grade_data=grade_data)
         deadline = time.monotonic() + timeout

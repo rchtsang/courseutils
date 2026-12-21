@@ -230,8 +230,9 @@ class FakeProgress:
 
 
 class FakeUploadAssignment:
-    def __init__(self, progress):
+    def __init__(self, progress, published=True):
         self.progress = progress
+        self.published = published
         self.grade_data = None
 
     def submissions_bulk_update(self, grade_data):
@@ -318,6 +319,14 @@ class UploadGradesTests(unittest.TestCase):
         grade_data = self.upload(FakeProgress(['completed']))
 
         self.assertEqual(sorted(grade_data), [1, 2])
+
+    def test_upload_rejects_unpublished_assignment(self):
+        assignment = FakeUploadAssignment(None, published=False)
+        self.canvas.course = FakeCourse(assignment)
+
+        with self.assertRaisesRegex(RuntimeError, 'not published'):
+            self.canvas.upload_grades('quiz1')
+        self.assertIsNone(assignment.grade_data)
 
     def test_upload_raises_on_failed_progress(self):
         with self.assertRaises(RuntimeError):
