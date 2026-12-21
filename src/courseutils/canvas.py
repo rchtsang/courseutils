@@ -155,6 +155,97 @@ class CanvasManager:
         update_table('students', self.db_conn, list(student_data.values()), ['canvas_id'])
 
 
+    GRADE_TOTAL_FIELDS = (
+        'current_score',
+        'current_grade',
+        'final_score',
+        'final_grade',
+        'unposted_current_score',
+        'unposted_final_score',
+    )
+
+    def fetch_grades(self) -> list[dict]:
+        """
+        Fetches the canvas gradebook, one dictionary per student
+
+        Each row holds the student (sid, canvas_id, name, sortable_name,
+        email, status), then one entry per canvas assignment in gradebook order
+        (by assignment group, then position), keyed by assignment name, then
+        the course totals in GRADE_TOTAL_FIELDS. An assignment entry is the
+        score, 'EX' when excused, or None when ungraded. Duplicate assignment
+        names get the canvas id appended, e.g. "Quiz (1234)".
+
+        Canvas "current" totals ignore ungraded assignments, "final" totals
+        count them as 0, and "unposted" totals include grades hidden from
+        students. Totals are None when canvas has none.
+
+        Only students in the local "students" table with an active canvas
+        student enrollment are included.
+
+        :returns:   gradebook rows, sorted by sortable name
+        :rtype:     list[dict]
+        """
+        students = {
+            int(row['canvas_id']): row for row in self.db_conn.execute(
+                "SELECT canvas_id, sid, name, sortable_name, email, status "
+                "FROM students"
+            ).fetchall()
+        }
+
+        assignments = []
+        groups = self.course.get_assignment_groups(include=['assignments'])
+        for group in sorted(groups, key=lambda g: g.position):
+            assignments.extend(sorted(
+                getattr(group, 'assignments', None) or [],
+                key=lambda a: a['position'],
+            ))
+        names = [a['name'] for a in assignments]
+        columns = {
+            a['id']: a['name'] if names.count(a['name']) == 1
+            else f"{a['name']} ({a['id']})"
+            for a in assignments
+        }
+
+        rows = {}
+        for e in self.course.get_enrollments(
+            type=['StudentEnrollment'],
+            state=['active'],
+            per_page=100,
+        ):
+            # cross-listed students have one enrollment per section, each
+            # carrying the same course totals
+            if e.user_id in rows or e.user_id not in students:
+                continue
+            student = students[e.user_id]
+            totals = getattr(e, 'grades', None) or {}
+            rows[e.user_id] = {
+                'sid': student['sid'],
+                'canvas_id': e.user_id,
+                'name': student['name'],
+                'sortable_name': student['sortable_name'],
+                'email': student['email'],
+                'status': student['status'],
+                **{column: None for column in columns.values()},
+                **{field: totals.get(field) for field in self.GRADE_TOTAL_FIELDS},
+            }
+
+        if rows and columns:
+            for sub in self.course.get_multiple_submissions(
+                student_ids=['all'],
+                per_page=100,
+            ):
+                row = rows.get(sub.user_id)
+                if row is None or sub.assignment_id not in columns:
+                    continue
+                if getattr(sub, 'excused', False):
+                    value = 'EX'
+                else:
+                    value = getattr(sub, 'score', None)
+                row[columns[sub.assignment_id]] = value
+
+        return sorted(rows.values(), key=lambda r: r['sortable_name'])
+
+
     def upload_grades(
         self,
         assignment_id: str,

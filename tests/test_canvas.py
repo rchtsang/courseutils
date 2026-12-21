@@ -334,6 +334,115 @@ class UploadGradesTests(unittest.TestCase):
 
 
 
+class FakeEnrollment:
+    def __init__(self, user_id, grades=None):
+        self.user_id = user_id
+        if grades is not None:
+            self.grades = grades
+
+
+class FakeGroup:
+    def __init__(self, position, assignments):
+        self.position = position
+        self.assignments = assignments
+
+
+class FakeSubmission:
+    def __init__(self, user_id, assignment_id, score, excused=False):
+        self.user_id = user_id
+        self.assignment_id = assignment_id
+        self.score = score
+        self.excused = excused
+
+
+class FakeGradebookCourse:
+    def __init__(self, groups, enrollments, submissions):
+        self.groups = groups
+        self.enrollments = enrollments
+        self.submissions = submissions
+
+    def get_assignment_groups(self, **kwargs):
+        return self.groups
+
+    def get_enrollments(self, **kwargs):
+        return self.enrollments
+
+    def get_multiple_submissions(self, **kwargs):
+        return self.submissions
+
+
+class FetchGradesTests(unittest.TestCase):
+    def setUp(self):
+        self.db_conn = create_db()
+        self.db_conn.executemany("""
+            INSERT INTO students
+              (sid, canvas_id, sortable_name, name, email, section_id,
+               lab_section_id, status)
+            VALUES (?, ?, ?, ?, ?, NULL, NULL, 'enrolled')
+        """, [
+            ('s1', 1, 'B, Student', 'Student B', 's1@example.edu'),
+            ('s2', 2, 'A, Student', 'Student A', 's2@example.edu'),
+        ])
+        self.canvas = CanvasManager.__new__(CanvasManager)
+        self.canvas.db_conn = self.db_conn
+
+    def tearDown(self):
+        self.db_conn.close()
+
+    def test_fetch_grades(self):
+        totals = {
+            'current_score': 91.5, 'current_grade': 'A-',
+            'final_score': 80.25, 'final_grade': 'B-',
+            'unposted_current_score': 92.0, 'unposted_final_score': 81.0,
+            'html_url': 'https://canvas.example/grades',
+        }
+        self.canvas.course = FakeGradebookCourse(
+            groups=[
+                FakeGroup(2, [{'id': 30, 'name': 'Exam 1', 'position': 1}]),
+                FakeGroup(1, [
+                    {'id': 11, 'name': 'Quiz', 'position': 2},
+                    {'id': 10, 'name': 'Quiz', 'position': 1},
+                    {'id': 20, 'name': 'HW 1', 'position': 3},
+                ]),
+            ],
+            enrollments=[
+                FakeEnrollment(1, totals),
+                # second section of a cross-listed student
+                FakeEnrollment(1, {'current_score': 0}),
+                # no grades yet
+                FakeEnrollment(2),
+                # not in the local students table
+                FakeEnrollment(3, totals),
+            ],
+            submissions=[
+                FakeSubmission(1, 10, 8.0),
+                FakeSubmission(1, 11, None, excused=True),
+                FakeSubmission(1, 30, 45.5),
+                FakeSubmission(3, 10, 9.0),
+                # assignment not in any group
+                FakeSubmission(1, 99, 1.0),
+            ],
+        )
+
+        rows = self.canvas.fetch_grades()
+
+        self.assertEqual([r['sid'] for r in rows], ['s2', 's1'])
+        self.assertEqual(list(rows[1]), [
+            'sid', 'canvas_id', 'name', 'sortable_name', 'email', 'status',
+            'Quiz (10)', 'Quiz (11)', 'HW 1', 'Exam 1',
+            'current_score', 'current_grade', 'final_score', 'final_grade',
+            'unposted_current_score', 'unposted_final_score',
+        ])
+        self.assertEqual(rows[1]['Quiz (10)'], 8.0)
+        self.assertEqual(rows[1]['Quiz (11)'], 'EX')
+        self.assertIsNone(rows[1]['HW 1'])
+        self.assertEqual(rows[1]['Exam 1'], 45.5)
+        self.assertEqual(rows[1]['final_grade'], 'B-')
+        self.assertEqual(rows[1]['email'], 's1@example.edu')
+        self.assertEqual(rows[0]['Quiz (10)'], None)
+        self.assertIsNone(rows[0]['current_score'])
+
+
 class FakeUser:
     def __init__(self, id, sis_user_id, email, enrollments):
         self.id = id
