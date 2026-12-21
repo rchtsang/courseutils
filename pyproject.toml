@@ -1,6 +1,6 @@
 [project]
 name = "courseutils"
-version = "0.4.1"
+version = "0.4.2"
 description = "my python library for course admin and grading"
 readme = "README.md"
 authors = [
