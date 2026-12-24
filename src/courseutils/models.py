@@ -43,12 +43,8 @@ class Submission(NamedTuple):
     assignment_id: str
     total_score: float | None
     status: str
-    # Gradescope ID (shared by a group submission), or 'external'
-    submission_id: str | None
     submission_time: str
     lateness: str
-    view_count: int | None
-    submission_count: int | None
     last_updated: str
 
 
@@ -71,34 +67,19 @@ class GradeOperation(NamedTuple):
 
 
 class Question(NamedTuple):
-    id: str
     assignment_id: str
+    name: str
+    position: int
     title: str | None
-    max_points: float
-
-
-class RubricItem(NamedTuple):
-    id: str
-    assignment_id: str
-    question_id: str
-    rubric_idx: int
-    description: str | None
+    max_points: float | None
 
 
 class QuestionScore(NamedTuple):
     sid: str
-    question_id: str
-    score: float
-    adjustment: float | None
-    comments: str | None
-    grader: str | None
-    tags: str | None
-
-
-class RubricItemApplied(NamedTuple):
-    sid: str
     assignment_id: str
-    rubric_id: str
+    question: str
+    score: float | None
+    comments: str | None
 
 
 class Operation(NamedTuple):
@@ -118,7 +99,5 @@ TABLE_NAMES = {
     Grade: "grades",
     GradeOperation: "grade_operations",
     Question: "questions",
-    RubricItem: "rubric_items",
     QuestionScore: "question_scores",
-    RubricItemApplied: "rubric_items_applied",
 }

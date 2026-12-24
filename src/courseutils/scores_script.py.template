@@ -1,0 +1,112 @@
+"""Put together the scores of __ASSIGNMENT_ID__ and store them in the workbook.
+
+Run it from the course directory, as often as you like:
+
+    python scripts/scores___ASSIGNMENT_ID__.py
+
+This file is yours: courseutils only provides what is imported below, and
+import_scores() at the bottom. How the scores are calculated is up to you. As
+generated, it adds up two Gradescope assignments, "part1" and "part2".
+"""
+
+import warnings
+from datetime import timedelta
+from pathlib import Path
+
+from courseutils.config import find_config, load_config
+from courseutils.gradescope import GradescopeManager
+from courseutils.models import Student
+from courseutils.policy import parse_timedelta
+
+ASSIGNMENT_ID = "__ASSIGNMENT_ID__"
+
+# "Download Grades" files from Gradescope, in the course's exports directory.
+PARTS = {
+    "part1": "scores-__ASSIGNMENT_ID__-part1.csv",
+    "part2": "scores-__ASSIGNMENT_ID__-part2.csv",
+}
+
+# Optional: the questions or other parts shown to students in the grade
+# comments, in this order. Give the max points, or a title too:
+#     "1": {"title": "Setup", "max_points": 50}
+QUESTIONS = {
+    "part1": None,
+    "part2": None,
+}
+
+
+def read_parts(cm):
+    """Read each part into {email: {"total_score": ..., "status": ..., ...}}."""
+    return {
+        part: {
+            row["email"].lower(): row
+            for row in GradescopeManager.process_scores(
+                cm.grading_path / name, ASSIGNMENT_ID)["submissions"]
+        }
+        for part, name in PARTS.items()
+    }
+    # Other sources work the same way, for example:
+    #
+    # - a CSV file:
+    #       with open(cm.grading_path / "clicker.csv", newline="") as file:
+    #           rows = {row["Email"].lower(): row for row in csv.DictReader(file)}
+    # - another assignment in the workbook:
+    #       cm.db_conn.execute("SELECT sid, total_score FROM submissions"
+    #                          " WHERE assignment_id = 'hw1'")
+
+
+def build_record(student, parts):
+    """Work out one student's score."""
+    submitted = {
+        part: rows[student.email.lower()] for part, rows in parts.items()
+        if student.email.lower() in rows
+        and rows[student.email.lower()]["status"] != "Missing"
+    }
+    if not submitted:
+        return {"student": student.sid, "score": None, "status": "Missing"}
+
+    missing = [part for part in parts if part not in submitted]
+    if missing:
+        warnings.warn(f"{student.email}: {', '.join(missing)} not submitted, "
+                      "counted as 0")
+
+    scores = {part: row["total_score"] for part, row in submitted.items()}
+    if None in scores.values():
+        total = None  # not fully graded yet: no grade
+    else:
+        total = sum(scores.values())
+        # Any other rule can go here, e.g. a scaled part, or full credit from
+        # 70% of the points:
+        #     total = 20 * attended + 80 * scores["part1"] / 15
+        #     total = 100 if total >= 70 else total
+
+    return {
+        # required; the student is a sid or an email
+        "student": student.sid,
+        "score": total,  # None: ungraded
+        # optional
+        "lateness": max(
+            (parse_timedelta(row["lateness"]) for row in submitted.values()),
+            default=timedelta()),
+        "submitted": max(row["submission_time"] for row in submitted.values()),
+        "questions": {
+            **{part: {"score": 0, "comments": "not submitted"}
+               for part in missing},
+            **scores,
+        },
+    }
+
+
+def build_records(cm):
+    parts = read_parts(cm)
+    return [
+        build_record(student, parts) for student in cm.get_rows(Student)
+        if student.status == "enrolled"
+    ]
+
+
+if __name__ == "__main__":
+    # saves the workbook at the end, unless something fails
+    with load_config(find_config(Path(__file__).parent)).open() as cm:
+        cm.import_scores(ASSIGNMENT_ID, build_records(cm), QUESTIONS)
+        print(f"Stored the scores of {ASSIGNMENT_ID} in {cm.path}")

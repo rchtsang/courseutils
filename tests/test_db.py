@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from courseutils.db import SCHEMA_VERSION, open_sqlite_copy
+from courseutils.db import SCHEMA_VERSION, create_db, open_sqlite_copy
 
 
 V1_SCHEMA = Path(__file__).parent / "fixtures" / "schema_v1.sql"
@@ -57,29 +57,26 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(
             db_conn.execute("SELECT count(*) FROM grade_operations").fetchone()[0], 1)
         self.assertEqual(
-            db_conn.execute("SELECT submission_id FROM submissions").fetchone()[0],
-            '101',
-        )
+            tuple(db_conn.execute("SELECT * FROM submissions").fetchone()),
+            ('s1', 'q1', 7, 'Graded', '', '0:00:00', '2026-01-01'))
         self.assertEqual(
             tuple(db_conn.execute("SELECT * FROM assignments").fetchone()),
             ('q1', 1, None, 'Quiz 1', 'quiz', 10, None, None))
         self.assertEqual(
             tuple(db_conn.execute("SELECT * FROM assignment_groups").fetchone()),
             ('quiz', 5, 10))
-        # submission IDs need not be unique (external data, group submissions)
-        db_conn.executescript("""
-            INSERT INTO students VALUES
-              ('s2', 2, 'Two, S', 'S Two', 's2@example.edu', NULL, NULL, 'enrolled'),
-              ('s3', 3, 'Three, S', 'S Three', 's3@example.edu', NULL, NULL, 'enrolled');
-            INSERT INTO submissions VALUES
-              ('s2', 'q1', 5, 'Graded', 'external', '', '0:00:00', 0, 1, ''),
-              ('s3', 'q1', 6, 'Graded', 'external', '', '0:00:00', 0, 1, '');
-        """)
-        db_conn.execute(
-            "UPDATE submissions SET submission_id = '101' WHERE sid = 's2'")
-        self.assertIsNone(db_conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE name = 'unique_submission_id'"
-        ).fetchone())
+        # the result is the current schema
+        current = create_db()
+        tables = [row['name'] for row in current.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")]
+        for table in tables:
+            for pragma in ('table_info', 'foreign_key_list'):
+                with self.subTest(table, pragma=pragma):
+                    self.assertEqual(*[
+                        sorted(map(tuple, conn.execute(f"PRAGMA {pragma}({table})")))
+                        for conn in (db_conn, current)
+                    ])
+        current.close()
         # foreign keys are enforced again after migrating
         self.assertEqual(db_conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
         with self.assertRaises(sqlite3.IntegrityError):

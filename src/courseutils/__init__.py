@@ -12,13 +12,12 @@ from .models import (
     GradeOperation,
     Question,
     QuestionScore,
-    RubricItem,
-    RubricItemApplied,
     Student,
     Submission,
     TABLE_NAMES,
 )
 from .policy import GradeContext, GradeState, Policy, question_breakdown
+from .scores import import_scores
 from .workbook import CourseWorkbook
 
 if TYPE_CHECKING:
@@ -135,6 +134,48 @@ class CourseManager:
             for row in self.db_conn.execute(f"SELECT * FROM {table}")
         ]
 
+    def import_scores(
+        self,
+        assignment_id: str,
+        records: Iterable[Mapping[str, object]],
+        questions: Mapping[str, object] | None = None,
+    ) -> list[str]:
+        """
+        Store scores of an assignment, wherever they come from.
+
+        A record describes one student::
+
+            {
+                "student": "ada@example.edu",  # or the sid
+                "score": 86.5,                 # None if ungraded
+                # optional:
+                "status": "Graded",            # Ungraded, or Missing
+                "lateness": "26:00:00",        # or a timedelta
+                "submitted": "2026-10-07 21:14",  # or a datetime
+                "questions": {
+                    "1": 42,
+                    "2": {"score": 44.5, "comments": "missing units"},
+                },
+            }
+
+        The score is what counts; question scores only explain it in the
+        grade comments. A record replaces everything stored for its student,
+        and other students are not changed. ``last_updated`` is only set for
+        students whose data is different. If anything is wrong with a record,
+        nothing is stored.
+
+        :param assignment_id:  local assignment ID
+        :param records:        one mapping per student
+        :param questions:      optional description of all questions, in
+            order: their max points, or a mapping with ``title`` and
+            ``max_points``. Questions that are not listed are deleted. If
+            omitted, new questions in the records are added without either.
+        :returns: students who are not in the roster. They are skipped, with a
+            warning.
+        :raises CourseDataError: if the assignment or a record is invalid
+        """
+        return import_scores(self.db_conn, assignment_id, records, questions)
+
     def register_policies(self, policies: Iterable[Policy]):
         """
         Register policies used by subsequent calls to :meth:`build_grades`.
@@ -167,7 +208,8 @@ class CourseManager:
 
         Manual operations have no generating policy and survive policy
         regeneration. The operation type must be handled by a registered
-        policy before :meth:`build_grades` can resolve it.
+        policy before :meth:`build_grades` can resolve it. If the student has
+        no submission yet, it takes effect once there is one.
 
         :param sid:            student ID
         :param assignment_id:  local assignment ID
@@ -264,15 +306,11 @@ class CourseManager:
             questions_by_assignment = defaultdict(list)
             for question in self.get_rows(Question):
                 questions_by_assignment[question.assignment_id].append(question)
-            question_scores_by_student = defaultdict(list)
+            question_scores = defaultdict(list)
             for question_score in self.get_rows(QuestionScore):
-                question_scores_by_student[question_score.sid].append(question_score)
-            rubric_items_by_assignment = defaultdict(list)
-            for rubric_item in self.get_rows(RubricItem):
-                rubric_items_by_assignment[rubric_item.assignment_id].append(rubric_item)
-            rubric_items_applied_by_student = defaultdict(list)
-            for rubric_item in self.get_rows(RubricItemApplied):
-                rubric_items_applied_by_student[rubric_item.sid].append(rubric_item)
+                question_scores[
+                    question_score.sid, question_score.assignment_id
+                ].append(question_score)
 
             submissions = {
                 (submission.sid, submission.assignment_id): submission
@@ -282,24 +320,12 @@ class CourseManager:
             # grade states per student, keyed by assignment ID
             states: dict[str, dict[str, GradeState]] = defaultdict(dict)
             for (sid, assignment_id), submission in submissions.items():
-                questions = tuple(questions_by_assignment[assignment_id])
-                question_ids = {question.id for question in questions}
                 contexts[(sid, assignment_id)] = GradeContext(
                     student=students[sid],
                     assignment=assignments[assignment_id],
                     submission=submission,
-                    questions=questions,
-                    question_scores=tuple(
-                        score
-                        for score in question_scores_by_student[sid]
-                        if score.question_id in question_ids
-                    ),
-                    rubric_items=tuple(rubric_items_by_assignment[assignment_id]),
-                    rubric_items_applied=tuple(
-                        rubric_item
-                        for rubric_item in rubric_items_applied_by_student[sid]
-                        if rubric_item.assignment_id == assignment_id
-                    ),
+                    questions=tuple(questions_by_assignment[assignment_id]),
+                    question_scores=tuple(question_scores[sid, assignment_id]),
                 )
                 score = submission.total_score
                 if score is None and submission.status == 'Missing':
@@ -341,7 +367,11 @@ class CourseManager:
                         raise PolicyError(
                             f"operation {operation.id} parameters must be an object"
                         )
-                    context = contexts[(operation.sid, operation.assignment_id)]
+                    context = contexts.get(
+                        (operation.sid, operation.assignment_id))
+                    if context is None:
+                        # recorded before the student has a submission
+                        continue
                     context = context._replace(
                         student_grades=snapshots[operation.sid])
                     states[operation.sid][operation.assignment_id] = policy.apply(

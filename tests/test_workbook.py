@@ -12,6 +12,7 @@ from courseutils import CourseManager
 from courseutils.models import Assignment, Grade, Student, Submission
 from courseutils.policy import DropPolicy
 from courseutils.workbook import (
+    ASSIGNMENT_TABLES,
     GENERATED_TABLES,
     TABLE_ORDER,
     WorkbookConflictError,
@@ -37,15 +38,11 @@ def populate(conn):
            '2026-09-23 23:59', NULL);
         INSERT INTO assignment_groups VALUES ('quiz', 21, 0.25);
         INSERT INTO submissions VALUES
-          ('00123', 'quiz1', 7, 'Graded', '101', '2026-01-01', '36:00:00', 1, 1, 'x'),
-          ('s2', 'quiz1', NULL, 'Ungraded', 'external', '', '0:00:00', 0, 0, 'x');
-        INSERT INTO questions VALUES ('quiz1_q1', 'quiz1', 'Short', 10);
-        INSERT INTO rubric_items VALUES
-          ('quiz1_q1_r0', 'quiz1', 'quiz1_q1', 0, 'Correct');
+          ('00123', 'quiz1', 7, 'Graded', '2026-01-01', '36:00:00', 'x'),
+          ('s2', 'quiz1', NULL, 'Ungraded', '', '0:00:00', 'x');
+        INSERT INTO questions VALUES ('quiz1', '1', 1, 'Short', 10);
         INSERT INTO question_scores VALUES
-          ('00123', 'quiz1_q1', 7, 0, '=5 points' || char(10) || 'line two',
-           'TA', NULL);
-        INSERT INTO rubric_items_applied VALUES ('00123', 'quiz1', 'quiz1_q1_r0');
+          ('00123', 'quiz1', '1', 7, '=5 points' || char(10) || 'line two');
         INSERT INTO grade_operations
           (sid, assignment_id, type, priority, parameters, policy)
         VALUES ('s2', 'quiz1', 'drop', 5, '{"reason": "medical"}', NULL);
@@ -56,7 +53,7 @@ def dump(conn):
     return {
         table: sorted(
             tuple(row) for row in conn.execute(f"SELECT * FROM {table}"))
-        for table in TABLE_ORDER
+        for table in (*TABLE_ORDER, *ASSIGNMENT_TABLES)
     }
 
 
@@ -97,7 +94,8 @@ class WorkbookTests(unittest.TestCase):
         expected = self.create()
 
         wb = openpyxl.load_workbook(self.path)
-        self.assertEqual(wb.sheetnames, list(TABLE_ORDER))
+        self.assertEqual(
+            wb.sheetnames, [*TABLE_ORDER, 'gradebook', 'quiz1', 'hw1'])
         cm = self.course()
         self.assertEqual(dump(cm.db_conn), expected)
         # values that Excel would otherwise convert stay text
@@ -129,10 +127,15 @@ class WorkbookTests(unittest.TestCase):
     def test_generated_sheet_is_marked_and_protected(self):
         self.create()
         wb = openpyxl.load_workbook(self.path)
-        ws = wb['grades']
-
-        self.assertTrue(ws.protection.sheet)
-        self.assertIn(GENERATED_TABLES['grades'], ws['A1'].comment.text)
+        self.assertTrue(wb['uploaded_grades'].protection.sheet)
+        self.assertIn(GENERATED_TABLES['uploaded_grades'],
+                      wb['uploaded_grades']['A1'].comment.text)
+        self.assertTrue(wb['gradebook'].protection.sheet)
+        self.assertEqual(
+            [[cell.value for cell in row] for row in wb['gradebook'].rows],
+            [['email', 'name', 'sid', 'quiz1', 'hw1'],
+             ['s1@example.edu', 'S One', '00123', 'EX', None],
+             ['s2@example.edu', 'S Two', 's2', 'EX', None]])
         ops = wb['grade_operations']
         policy_col = self.header(ops).index('policy')
         fonts = {
@@ -149,9 +152,9 @@ class WorkbookTests(unittest.TestCase):
             # Excel turned a numeric SID and canvas id into numbers
             ws.append([4567.0, 3.0, 'Three, S', 'S Three', 's3@example.edu',
                        None, None, 'enrolled'])
-            grades = wb['grades']
-            excused = self.header(grades).index('excused')
-            grades.cell(row=2, column=excused + 1).value = None
+            quiz = wb['quiz1']
+            excused = self.header(quiz).index('excused')
+            quiz.cell(row=2, column=excused + 1).value = None
         self.edit(change)
 
         cm = self.course()
@@ -385,7 +388,7 @@ class WorkbookTests(unittest.TestCase):
         cm = self.course()
         self.assertEqual(
             cm.get_rows(Grade), [Grade('s1', 'q1', 39.21, 'kept', 0)])
-        self.assertEqual(cm.get_rows(Submission)[0].submission_id, '101')
+        self.assertEqual(cm.get_rows(Submission)[0].total_score, 7)
         cm.close()
         with self.assertRaises(FileExistsError):
             convert_sqlite(db_path, self.path)

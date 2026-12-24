@@ -16,6 +16,8 @@ from . import CourseManager
 from .checks import check_weights, find_reminders
 from .config import find_config, load_config, setup_course
 from .errors import CourseDataError, CourseUtilsError
+from .scores import create_script
+from .workbook import convert_sqlite, migrate_workbook
 
 if TYPE_CHECKING:
     from .canvas import SyncChange
@@ -187,6 +189,76 @@ def status():
             console.print("Nothing needs attention.")
     finally:
         cm.close()
+
+
+@app.command()
+def script(
+    assignment: Annotated[str, typer.Argument(
+        help="Id in the assignments sheet.")],
+):
+    """
+    Write a Python script that puts the scores of an assignment together.
+
+    For assignments that are not one Gradescope assignment: adapt the script
+    to read any files and calculate the scores, then run it.
+    """
+    with open_course() as cm:
+        if not cm.db_conn.execute(
+                "SELECT 1 FROM assignments WHERE id = ?",
+                (assignment,)).fetchone():
+            raise CourseDataError(
+                f"assignment {assignment!r} is not in the assignments sheet of "
+                f"{cm.path}")
+        path = create_script(cm.root, assignment)
+        console.print(f"[green]created[/]  {escape(str(path))}")
+        console.print(
+            "Adapt it, then run it with Python to store the scores in the "
+            "workbook.")
+
+
+@app.command()
+def migrate(
+    file: Annotated[Path | None, typer.Argument(
+        help="Workbook, or sqlite database of courseutils < 0.4. Defaults to "
+        "the workbook of the current course.")] = None,
+):
+    """
+    Convert course data from an older courseutils.
+
+    The result is compared with the original, which is kept. Canvas is not
+    used.
+    """
+    if file is None:
+        file = load_config(find_config()).workbook
+    if file.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
+        target = file.with_suffix(".xlsx")
+        if not file.is_file():
+            raise CourseDataError(f"database not found: {file}")
+        if target.exists():
+            raise CourseDataError(
+                f"{target} already exists; delete or rename it first")
+        with error_console.status("Converting"):
+            convert_sqlite(file, target)
+        console.print(f"[green]created[/]  {escape(str(target))}")
+        console.print(f"[dim]kept[/]     {escape(str(file))}")
+        return
+
+    with error_console.status("Converting"):
+        result = migrate_workbook(file)
+    if result.backup is None:
+        console.print(f"{escape(str(file))} is already up to date.")
+        return
+    console.print(f"[green]converted[/]  {escape(str(result.path))}")
+    console.print(f"[dim]original[/]   {escape(str(result.backup))}")
+    counts = result.counts
+    console.print(
+        f"\n{counts['submissions']} submission(s) and {counts['grades']} "
+        f"grade(s) of {counts['assignments']} assignment(s) were compared with "
+        "the original: they are the same.")
+    if result.dropped:
+        console.print("Only in the original:")
+        for item in result.dropped:
+            console.print(f"- {escape(item)}")
 
 
 def changes_table(changes: "list[SyncChange]", time_zone: str | None) -> Table:

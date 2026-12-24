@@ -71,18 +71,15 @@ CREATE TABLE IF NOT EXISTS assignment_groups (
   weight REAL
 );
 
--- exported gradescope submissions
+-- one student's work on an assignment, wherever its scores come from
 CREATE TABLE IF NOT EXISTS submissions (
   sid TEXT NOT NULL,
   assignment_id TEXT NOT NULL,
   total_score REAL,
   status TEXT NOT NULL CHECK (status IN ('Graded', 'Ungraded', 'Missing')),
-  -- Gradescope submission ID, or 'external' for data not from Gradescope
-  submission_id TEXT,
   submission_time TEXT NOT NULL,
   lateness TEXT NOT NULL,
-  view_count INTEGER,
-  submission_count INTEGER,
+  -- when courseutils last stored a change to this submission
   last_updated TEXT NOT NULL,
 
   PRIMARY KEY (sid, assignment_id),
@@ -95,8 +92,6 @@ CREATE TABLE IF NOT EXISTS submissions (
     ON UPDATE CASCADE
     ON DELETE CASCADE
 );
--- submission_id is not unique: members of a Gradescope group submission
--- share one ID, and data from elsewhere uses 'external'
 
 -- final assignment grades after processing submissions
 CREATE TABLE IF NOT EXISTS grades (
@@ -108,7 +103,11 @@ CREATE TABLE IF NOT EXISTS grades (
 
   PRIMARY KEY (sid, assignment_id),
 
-  FOREIGN KEY (sid, assignment_id) REFERENCES submissions (sid, assignment_id)
+  FOREIGN KEY (sid) REFERENCES students (sid)
+    ON UPDATE CASCADE
+    ON DELETE CASCADE,
+
+  FOREIGN KEY (assignment_id) REFERENCES assignments (id)
     ON UPDATE CASCADE
     ON DELETE CASCADE
 );
@@ -132,7 +131,8 @@ CREATE TABLE IF NOT EXISTS uploaded_grades (
     ON DELETE CASCADE
 );
 
--- persistent transformations applied when building final grades
+-- persistent transformations applied when building final grades. They may be
+-- recorded before the student has a submission.
 CREATE TABLE IF NOT EXISTS grade_operations (
   id INTEGER PRIMARY KEY,
   sid TEXT NOT NULL,
@@ -144,75 +144,45 @@ CREATE TABLE IF NOT EXISTS grade_operations (
 
   UNIQUE (sid, assignment_id, priority),
 
-  FOREIGN KEY (sid, assignment_id) REFERENCES submissions (sid, assignment_id)
+  FOREIGN KEY (sid) REFERENCES students (sid)
     ON UPDATE CASCADE
-    ON DELETE CASCADE
-);
-
--- questions derived from gradscope export
-CREATE TABLE IF NOT EXISTS questions (
-  id TEXT PRIMARY KEY,
-  assignment_id TEXT NOT NULL,
-  title TEXT,
-  max_points REAL NOT NULL,
-
-  UNIQUE (id, assignment_id),
+    ON DELETE CASCADE,
 
   FOREIGN KEY (assignment_id) REFERENCES assignments (id)
     ON UPDATE CASCADE
     ON DELETE CASCADE
 );
 
--- exported rubric item from gradescope for all assignments
-CREATE TABLE IF NOT EXISTS rubric_items (
-  id TEXT PRIMARY KEY,
+-- questions of an assignment, or any other breakdown of its score
+CREATE TABLE IF NOT EXISTS questions (
   assignment_id TEXT NOT NULL,
-  question_id TEXT NOT NULL,
-  rubric_idx INTEGER NOT NULL,
-  description TEXT,
+  name TEXT NOT NULL,
+  position INTEGER NOT NULL DEFAULT 0,
+  title TEXT,
+  max_points REAL,
 
-  UNIQUE (id, assignment_id),
-  UNIQUE (assignment_id, question_id, rubric_idx),
+  PRIMARY KEY (assignment_id, name),
 
-  FOREIGN KEY (question_id, assignment_id) REFERENCES questions (id, assignment_id)
+  FOREIGN KEY (assignment_id) REFERENCES assignments (id)
     ON UPDATE CASCADE
     ON DELETE CASCADE
 );
 
--- question scores derived from gradescope export
+-- a student's score on each question, with grader comments
 CREATE TABLE IF NOT EXISTS question_scores (
   sid TEXT NOT NULL,
-  question_id TEXT NOT NULL,
-  score REAL NOT NULL,
-  adjustment REAL,
-  comments TEXT,
-  grader TEXT,
-  tags TEXT,
-
-  PRIMARY KEY (sid, question_id),
-
-  FOREIGN KEY (sid) REFERENCES students (sid)
-    ON UPDATE CASCADE
-    ON DELETE CASCADE,
-
-  FOREIGN KEY (question_id) REFERENCES questions (id)
-    ON UPDATE CASCADE
-    ON DELETE CASCADE
-);
-
--- rubric items applied to students
-CREATE TABLE IF NOT EXISTS rubric_items_applied (
-  sid TEXT NOT NULL,
   assignment_id TEXT NOT NULL,
-  rubric_id TEXT NOT NULL,
+  question TEXT NOT NULL,
+  score REAL,
+  comments TEXT,
 
-  PRIMARY KEY (sid, rubric_id),
+  PRIMARY KEY (sid, assignment_id, question),
 
-  FOREIGN KEY (sid) REFERENCES students (sid)
+  FOREIGN KEY (sid, assignment_id) REFERENCES submissions (sid, assignment_id)
     ON UPDATE CASCADE
     ON DELETE CASCADE,
 
-  FOREIGN KEY (rubric_id, assignment_id) REFERENCES rubric_items (id, assignment_id)
+  FOREIGN KEY (assignment_id, question) REFERENCES questions (assignment_id, name)
     ON UPDATE CASCADE
     ON DELETE CASCADE
 );

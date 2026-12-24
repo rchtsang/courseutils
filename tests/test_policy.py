@@ -64,14 +64,13 @@ class PolicyPipelineTests(unittest.TestCase):
         ])
         self.course.db_conn.executemany("""
             INSERT INTO submissions
-              (sid, assignment_id, total_score, status, submission_id,
-               submission_time, lateness, view_count, submission_count,
-               last_updated)
+              (sid, assignment_id, total_score, status,
+               submission_time, lateness, last_updated)
             VALUES
-              ('student-1', ?, 100, 'Graded', ?, ?, ?, 0, 1, '2026-01-01')
+              ('student-1', ?, 100, 'Graded', ?, ?, '2026-01-01')
         """, [
-            ('hw1', 1, '2026-01-01T12:00:00', '12:00:00'),
-            ('hw2', 2, '2026-01-02T12:00:00', '36:00:00'),
+            ('hw1', '2026-01-01T12:00:00', '12:00:00'),
+            ('hw2', '2026-01-02T12:00:00', '36:00:00'),
         ])
 
     def tearDown(self):
@@ -168,23 +167,41 @@ class PolicyPipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.course.build_grades()
 
+    def test_operation_recorded_before_the_submission(self):
+        self.course.db_conn.execute("DELETE FROM submissions WHERE assignment_id = 'hw2'")
+        self.course.add_operation('student-1', 'hw2', 'drop', 5, {})
+        self.course.register_policies([DropPolicy(self.course, 'drops', 5)])
+
+        self.course.build_grades()
+        self.assertEqual(
+            [g.assignment_id for g in self.course.get_rows(Grade)], ['hw1'])
+
+        self.course.import_scores('hw2', [{'student': 'student-1', 'score': 3}])
+        self.course.build_grades()
+        self.assertEqual(
+            {g.assignment_id: g.excused for g in self.course.get_rows(Grade)},
+            {'hw1': 0, 'hw2': 1})
+
     def test_grade_comments_break_down_questions(self):
         db = self.course.db_conn
         db.executemany("""
-            INSERT INTO questions (id, assignment_id, title, max_points)
-            VALUES (?, 'hw1', ?, ?)
+            INSERT INTO questions
+              (assignment_id, name, position, title, max_points)
+            VALUES ('hw1', ?, ?, ?, ?)
         """, [
-            ('hw1_q10', 'Essay', 50),
-            ('hw1_q1.2', None, 20),
-            ('hw1_q1.1', 'Setup', 30),
+            ('10', 3, 'Essay', 50),
+            ('1.2', 2, None, 20),
+            ('1.1', 1, 'Setup', 30),
+            ('demo', 4, None, None),
         ])
         db.executemany("""
             INSERT INTO question_scores
-              (sid, question_id, score, adjustment, comments, grader, tags)
-            VALUES ('student-1', ?, ?, 0, ?, 'TA', '')
+              (sid, assignment_id, question, score, comments)
+            VALUES ('student-1', 'hw1', ?, ?, ?)
         """, [
-            ('hw1_q1.1', 25, 'missing units\nsee solution'),
-            ('hw1_q10', 45.5, ''),
+            ('1.1', 25, 'missing units\nsee solution'),
+            ('10', 45.5, ''),
+            ('demo', 1, None),
         ])
         self.course.register_policies([
             AdjustmentPolicy(
@@ -209,6 +226,7 @@ class PolicyPipelineTests(unittest.TestCase):
             "  see solution",
             "Q1.2: -/20",
             "Q10 (Essay): 45.5/50",
+            "demo: 1",
             "Score adjustment: 100 -> 105 points (bonus)",
         ]))
         # no question scores: no breakdown
@@ -276,9 +294,9 @@ class QuizPolicyTests(unittest.TestCase):
         ])
         # the final has no max_points; it falls back to its questions
         db.executemany("""
-            INSERT INTO questions (id, assignment_id, title, max_points)
-            VALUES (?, 'final', NULL, ?)
-        """, [('final_q1', 120), ('final_q2', 80)])
+            INSERT INTO questions (assignment_id, name, max_points)
+            VALUES ('final', ?, ?)
+        """, [('1', 120), ('2', 80), ('bonus', None)])
         self.set_scores({
             ('s1', 'quiz1'): 5,
             ('s1', 'quiz2'): 18,
@@ -291,10 +309,9 @@ class QuizPolicyTests(unittest.TestCase):
     def set_scores(self, scores, status='Graded'):
         self.course.db_conn.executemany("""
             INSERT INTO submissions
-              (sid, assignment_id, total_score, status, submission_id,
-               submission_time, lateness, view_count, submission_count,
-               last_updated)
-            VALUES (?, ?, ?, ?, NULL, '', '0:00:00', 0, 1, '2026-01-01')
+              (sid, assignment_id, total_score, status,
+               submission_time, lateness, last_updated)
+            VALUES (?, ?, ?, ?, '', '0:00:00', '2026-01-01')
         """, [
             (sid, assignment_id, score, status)
             for (sid, assignment_id), score in scores.items()

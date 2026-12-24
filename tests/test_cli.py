@@ -2,6 +2,10 @@
 
 import io
 import os
+import shutil
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -15,6 +19,9 @@ from test_canvas import FakeAssignmentServer, FakeResponse
 
 from courseutils import cli
 from courseutils.config import CONFIG_NAME, load_config
+
+
+FIXTURES = Path(__file__).parent / 'fixtures'
 
 
 def user(id, section_id, **fields):
@@ -295,6 +302,68 @@ class CliTests(unittest.TestCase):
         # without Canvas, the rest is still checked
         with patch.dict('os.environ', clear=True):
             self.assertIn('could not be checked', self.ok('status'))
+
+    def test_script_combines_scores(self):
+        self.setup_course()
+        self.fill_in()
+        self.assertIn("not in the assignments sheet", self.run_cli('script', 'hw9')[1])
+
+        self.ok('script', 'hw1')
+
+        script = self.course / 'scripts' / 'scores_hw1.py'
+        self.assertIn("already exists", self.run_cli('script', 'hw1')[1])
+        header = ("Name,SID,Email,1: A (10.0 pts),Total Score,Max Points,Status,"
+                  "Submission ID,Submission Time,Lateness (H:M:S),View Count,"
+                  "Submission Count\n")
+        exports = self.course / 'exports'
+        (exports / 'scores-hw1-part1.csv').write_text(
+            header
+            + "User 1,s1,s1@example.edu,8,8,10,Graded,5,2026-01-01,1:00:00,1,1\n"
+            + "User 2,s2,S2@example.edu,9,9,10,Graded,6,2026-01-01,0:00:00,1,1\n")
+        (exports / 'scores-hw1-part2.csv').write_text(
+            header
+            + "User 1,s1,s1@example.edu,5,5,10,Graded,7,2026-01-02,26:00:00,1,1\n"
+            + "User 2,s2,s2@example.edu,,,10,Missing,,,,,\n")
+        # from another directory, as its own process
+        result = subprocess.run(
+            [sys.executable, str(script)], cwd=self.root,
+            capture_output=True, text=True)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("s2@example.edu: part2 not submitted", result.stderr)
+        self.assertEqual(
+            self.rows("SELECT sid, total_score, status, lateness"
+                      " FROM submissions ORDER BY sid"),
+            [('s1', 13, 'Graded', '26:00:00'), ('s2', 9, 'Graded', '0:00:00')])
+        self.assertEqual(
+            self.rows("SELECT sid, question, score, comments"
+                      " FROM question_scores ORDER BY sid, question"),
+            [('s1', 'part1', 8, None), ('s1', 'part2', 5, None),
+             ('s2', 'part1', 9, None), ('s2', 'part2', 0, 'not submitted')])
+
+    def test_migrate(self):
+        self.setup_course()
+        self.assertIn("already up to date", self.ok('migrate'))
+        shutil.copy(FIXTURES / 'workbook_v5.xlsx', self.workbook)
+        code, output = self.run_cli('status')
+        self.assertEqual(code, 1)
+        self.assertIn("run `course migrate`", output)
+
+        output = self.ok('migrate')
+
+        self.assertIn("4 submission(s) and 4 grade(s) of 2 assignment(s)", output)
+        self.assertIn("data.v5.xlsx", output)
+        self.assertIn("1 rubric items", output)
+        self.assertEqual(self.rows("SELECT count(*) FROM submissions"), [(4,)])
+
+        # a database of courseutils < 0.4
+        old = sqlite3.connect(self.root / 'course.db')
+        old.executescript((FIXTURES / 'schema_v1.sql').read_text())
+        old.close()
+        self.ok('migrate', str(self.root / 'course.db'))
+        self.assertTrue((self.root / 'course.xlsx').exists())
+        self.assertIn("already exists", self.run_cli(
+            'migrate', str(self.root / 'course.db'))[1])
 
 
 if __name__ == '__main__':

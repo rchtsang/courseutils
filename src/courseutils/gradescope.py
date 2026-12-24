@@ -2,11 +2,10 @@ import re
 import sqlite3 as sql
 import csv
 import warnings
-from datetime import datetime
 from pathlib import Path
 
-from .db import get_tablenames, update_table
-from .errors import CourseDataError, GradescopeError
+from .errors import GradescopeError
+from .scores import import_scores
 
 QUESTION_NAME_PTRN = re.compile(
     r"(?P<q>\d+(?:\.\d+)?)(?::(?P<name>.+))?\s*"
@@ -60,7 +59,8 @@ RUBRIC_COMMON_COLS = [
     ("SID", _caststr),
     ("Email", _caststr),
     ("Sections", _caststr),
-    ("Score", _castflt),
+    # includes the adjustment
+    ("Score", lambda s: float(s) if s else None),
     ("Submission Time", _caststr),
     ("Adjustment", _castflt),
     ("Comments", _caststr),
@@ -115,8 +115,9 @@ class GradescopeManager:
         """
         Process a gradescope-formatted csv scores file
 
-        Submissions keep every recognized column (e.g. ``name`` and
-        ``email``), not only the columns of the ``submissions`` table.
+        Submissions have every recognized column (e.g. ``name`` and
+        ``email``), and the score on question N as ``qN``. Scores are None if
+        blank.
 
         :param      path:               scores csv file
         :type       path:               Path
@@ -136,7 +137,7 @@ class GradescopeManager:
             if k in GRADES_COLNAME_MAPPING:
                 return GRADES_COLNAME_MAPPING[k](v)
             elif k in question_cols:
-                return float(v) if v else 0.0
+                return float(v) if v else None
             else:
                 # unrecognized columns are not stored; keep them as text
                 return v
@@ -144,8 +145,6 @@ class GradescopeManager:
         questions = []
         submissions = []
         skipped = []
-
-        last_updated = datetime.now().isoformat()
 
         with open(path, 'r', newline='', encoding='utf-8-sig') as f:
             fieldnames = csv.DictReader(f).fieldnames
@@ -157,9 +156,8 @@ class GradescopeManager:
                     continue
                 question_cols.add(_map_colname(fieldname))
                 questions.append(dict(
-                    id=f"{assignment_id}_q{m.group('q')}",
-                    assignment_id=assignment_id,
-                    title=m.group('name'),
+                    name=m.group('q'),
+                    title=(m.group('name') or '').strip() or None,
                     max_points=float(m.group('points')),
                 ))
 
@@ -172,7 +170,6 @@ class GradescopeManager:
                     skipped.append(GradescopeManager._skipped_row(path, submission))
                     continue
                 submission['assignment_id'] = assignment_id
-                submission['last_updated'] = last_updated
                 submissions.append(submission)
 
         return {
@@ -198,8 +195,7 @@ class GradescopeManager:
         :type       assignment_id:      str
         :param      roster:             student IDs to keep; rows for other
                                         students are skipped. None keeps all.
-        :returns:   extracted rubric items, question scores, applied rubric
-                    items, and skipped rows
+        :returns:   extracted question scores, and skipped rows
         :rtype:     dict[str,list[dict]]
         """
         if not path.is_file():
@@ -208,7 +204,7 @@ class GradescopeManager:
             raise GradescopeError(
                 f"evaluation file must be named like 'N_Title.csv': {path}")
 
-        question_id = f"{assignment_id}_q{m.group('q')}"
+        question = m.group('q')
 
         def coltype(k, v):
             if k in RUBRIC_COLNAME_MAPPING:
@@ -241,48 +237,17 @@ class GradescopeManager:
                     continue
                 entries.append(entry)
 
-        rubric_keys = {
-            k: i for i, k in enumerate([
-                k for k in fieldnames if k not in RUBRIC_COLNAME_MAPPING
-            ])
-        }
-        rubric_items = {}
-        for key, i in rubric_keys.items():
-            rubric_id = f"{question_id}_r{i}"
-            rubric_items[rubric_id] = {
-                'id': rubric_id,
-                'assignment_id': assignment_id,
-                'question_id': question_id,
-                'rubric_idx': i,
-                'description': key,
-            }
-
-        question_scores_keys = [
-            'sid', 'score', 'adjustment', 'comments', 'grader', 'tags'
-        ]
-        question_scores = []
-        rubric_items_applied = []
-
-        for entry in entries:
-            question_scores.append(dict([
-                (k, entry[k]) for k in question_scores_keys
-            ] + [
-                ('question_id', question_id),
-            ]))
-
-            for rubric_id, rubric_info in rubric_items.items():
-                if entry[rubric_info['description']] != "true":
-                    continue
-                rubric_items_applied.append(dict(
-                    sid=entry['sid'],
-                    assignment_id=assignment_id,
-                    rubric_id=rubric_id,
-                ))
-
         return {
-            'rubric_items': list(rubric_items.values()),
-            'question_scores': question_scores,
-            'rubric_items_applied': rubric_items_applied,
+            'question_scores': [
+                {
+                    'sid': entry['sid'],
+                    'email': entry['email'],
+                    'assignment_id': assignment_id,
+                    'question': question,
+                    'score': entry['score'],
+                    'comments': entry['comments'],
+                } for entry in entries
+            ],
             'skipped': skipped,
         }
 
@@ -301,75 +266,53 @@ class GradescopeManager:
         :type       assignment_id:      str
         :param      roster:             student IDs to keep; rows for other
                                         students are skipped. None keeps all.
-        :returns:   extracted rubric items, question scores, applied rubric
-                    items, and skipped rows
+        :returns:   extracted question scores, and skipped rows
         :rtype:     dict[str,list[dict]]
         """
         if not directory.is_dir():
             raise GradescopeError(
                 f"evaluations directory not found: {directory}")
 
-        evaluations = list(directory.glob("*.csv"))
-
         question_scores = []
-        rubric_items = []
-        rubric_items_applied = []
         skipped = []
-
-        for path in evaluations:
+        for path in sorted(directory.glob("*.csv")):
             extracted = GradescopeManager.process_evaluation(
                 path, assignment_id, roster)
             question_scores.extend(extracted['question_scores'])
-            rubric_items.extend(extracted['rubric_items'])
-            rubric_items_applied.extend(extracted['rubric_items_applied'])
             skipped.extend(extracted['skipped'])
 
         return {
             'question_scores': question_scores,
-            'rubric_items': rubric_items,
-            'rubric_items_applied': rubric_items_applied,
             'skipped': skipped,
         }
 
-    def _check_references(self, assignment_id: str, data: dict[str, list[dict]]):
-        """Raise a descriptive error for data that would violate a foreign key."""
-        if not self.db_conn.execute(
-            "SELECT 1 FROM assignments WHERE id = ?", (assignment_id,)
-        ).fetchone():
-            raise CourseDataError(
-                f"assignment {assignment_id!r} is not in the assignments table; "
-                "add it to the workbook before importing its exports"
-            )
-
-        known = {question['id'] for question in data['questions']} | {
-            row['id'] for row in self.db_conn.execute(
-                "SELECT id FROM questions WHERE assignment_id = ?",
-                (assignment_id,),
-            )
-        }
+    def _check_questions(self, assignment_id: str, questions: set[str]):
+        """Raise a descriptive error for evaluations of unknown questions."""
         missing = {}
         directory = self.grading_path / f"evaluations-{assignment_id}"
         for path in sorted(directory.glob("*.csv")):
             m = EVAL_FILENAME_PTRN.search(path.name)
-            question_id = f"{assignment_id}_q{m.group('q')}"
-            if question_id not in known:
-                missing[path.name] = question_id
+            if m.group('q') not in questions:
+                missing[path.name] = m.group('q')
         if missing:
             scores_path = self.grading_path / f"scores-{assignment_id}.csv"
             raise GradescopeError(
                 f"evaluation files in {directory} refer to questions that are "
                 f"not question columns of {scores_path}:\n" + "\n".join(
-                    f"  {name} -> {question_id}"
-                    for name, question_id in missing.items()
-                ) + f"\nquestions found: {sorted(known) or 'none'}\n"
+                    f"  {name} -> {question}"
+                    for name, question in missing.items()
+                ) + f"\nquestions found: {sorted(questions) or 'none'}\n"
                 "question columns must look like 'N: Title (P pts)' and "
                 "evaluation files like 'N_Title.csv'"
             )
 
     def load_assignment_data(self, assignment_id: str) -> list[dict[str, str]]:
         """
-        Process assignment data from exported gradescope evaluations and scores
-        and update local database tables
+        Import the exported Gradescope scores and evaluations of an assignment
+
+        Reads ``scores-<id>.csv`` and, if it exists, ``evaluations-<id>/``.
+        Without evaluations, there are question scores but no comments. The
+        assignment's questions are replaced by the exported ones.
 
         Rows for students not in the ``students`` table are skipped and
         reported with a warning.
@@ -380,55 +323,44 @@ class GradescopeManager:
         :rtype:     list[dict[str, str]]
         """
         roster = self._roster()
-        self.db_conn.execute("SAVEPOINT load_assignment_data")
-        try:
-            scores = self.process_scores(
-                self.grading_path / f"scores-{assignment_id}.csv",
-                assignment_id, roster)
+        scores = self.process_scores(
+            self.grading_path / f"scores-{assignment_id}.csv",
+            assignment_id, roster)
+        skipped = scores['skipped']
+        questions = {
+            question['name']: {
+                'title': question['title'],
+                'max_points': question['max_points'],
+            } for question in scores['questions']
+        }
+
+        evaluated: dict[str, dict[str, dict]] = {}
+        directory = self.grading_path / f"evaluations-{assignment_id}"
+        if directory.exists():
             evaluations = self.process_evaluations(
-                self.grading_path / f"evaluations-{assignment_id}",
-                assignment_id, roster)
-            submission_cols = get_tablenames(self.db_conn)['submissions']
-            scores['submissions'] = [
-                {k: v for k, v in submission.items() if k in submission_cols}
-                for submission in scores['submissions']
-            ]
-            skipped = scores.pop('skipped') + evaluations.pop('skipped')
-            data = {}
-            data.update(scores)
-            data.update(evaluations)
-            self._check_references(assignment_id, data)
+                directory, assignment_id, roster)
+            self._check_questions(assignment_id, set(questions))
+            skipped = skipped + evaluations['skipped']
+            for row in evaluations['question_scores']:
+                evaluated.setdefault(row['sid'], {})[row['question']] = {
+                    'score': row['score'], 'comments': row['comments']}
 
-            for table, keys in (
-                ('questions', ['id']),
-                ('submissions', ['sid', 'assignment_id']),
-                ('question_scores', ['sid', 'question_id']),
-                ('rubric_items', ['id']),
-            ):
-                if data[table]:
-                    update_table(table, self.db_conn, data[table], keys)
-
-            # rubric_items_applied is different, since it is purely
-            # relational.
-            # all data for the current assignment needs to be
-            # overwritten entirely.
-            self.db_conn.execute("""
-                DELETE FROM rubric_items_applied
-                WHERE assignment_id = ?
-            """, (assignment_id,))
-            self.db_conn.executemany("""
-                INSERT INTO rubric_items_applied
-                  (sid, assignment_id, rubric_id)
-                VALUES
-                  (:sid, :assignment_id, :rubric_id)
-            """, data['rubric_items_applied'])
-        except Exception:
-            self.db_conn.execute(
-                "ROLLBACK TO SAVEPOINT load_assignment_data")
-            raise
-        finally:
-            self.db_conn.execute(
-                "RELEASE SAVEPOINT load_assignment_data")
+        records = []
+        for submission in scores['submissions']:
+            question_scores = {}
+            if submission['status'] != 'Missing':
+                question_scores = {
+                    name: submission[f"q{name}"] for name in questions}
+            records.append({
+                'student': submission['sid'],
+                'score': submission['total_score'],
+                'status': submission['status'],
+                'lateness': submission['lateness'],
+                'submitted': submission['submission_time'],
+                'questions': {
+                    **question_scores, **evaluated.get(submission['sid'], {})},
+            })
+        import_scores(self.db_conn, assignment_id, records, questions)
 
         if skipped:
             students = sorted({
@@ -443,4 +375,3 @@ class GradescopeManager:
                 stacklevel=2,
             )
         return skipped
-

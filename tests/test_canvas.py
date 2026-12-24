@@ -578,10 +578,9 @@ class UploadGradesTests(unittest.TestCase):
         """)
         self.db_conn.executemany("""
             INSERT INTO submissions
-              (sid, assignment_id, total_score, status, submission_id,
-               submission_time, lateness, view_count, submission_count,
-               last_updated)
-            VALUES (?, 'quiz1', ?, 'Graded', NULL, '', '', 0, 1, '')
+              (sid, assignment_id, total_score, status,
+               submission_time, lateness, last_updated)
+            VALUES (?, 'quiz1', ?, 'Graded', '', '', '')
         """, [('s1', 8), ('s2', 5), ('s3', None)])
         self.db_conn.executemany("""
             INSERT INTO grades (sid, assignment_id, score, comments, excused)
@@ -712,10 +711,9 @@ class UploadGradesTests(unittest.TestCase):
         ])
         self.db_conn.executemany("""
             INSERT INTO submissions
-              (sid, assignment_id, total_score, status, submission_id,
-               submission_time, lateness, view_count, submission_count,
-               last_updated)
-            VALUES (?, 'quiz1', 7, 'Graded', NULL, '', '', 0, 1, '')
+              (sid, assignment_id, total_score, status,
+               submission_time, lateness, last_updated)
+            VALUES (?, 'quiz1', 7, 'Graded', '', '', '')
         """, [('s4',), ('s5',)])
         self.db_conn.executemany("""
             INSERT INTO grades (sid, assignment_id, score, comments, excused)

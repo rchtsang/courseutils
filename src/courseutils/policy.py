@@ -11,8 +11,6 @@ from .models import (
     Operation,
     Question,
     QuestionScore,
-    RubricItem,
-    RubricItemApplied,
     Student,
     Submission,
 )
@@ -29,8 +27,6 @@ class GradeContext(NamedTuple):
     submission: Submission
     questions: tuple[Question, ...]
     question_scores: tuple[QuestionScore, ...]
-    rubric_items: tuple[RubricItem, ...]
-    rubric_items_applied: tuple[RubricItemApplied, ...]
     student_grades: Mapping[str, "GradeState"] = MappingProxyType({})
     """This student's grade states, keyed by assignment ID, as of the start
     of the priority tier currently being applied."""
@@ -45,37 +41,34 @@ class GradeState(NamedTuple):
     excused: bool = False
 
 
-def _question_number(question: Question) -> str:
-    """Return a question's Gradescope number, e.g. ``"1.2"`` for ``hw0_q1.2``."""
-    return question.id.rsplit('_q', 1)[-1]
-
-
-def _question_sort_key(question: Question) -> tuple:
-    return tuple(
-        int(part) if part.isdigit() else part
-        for part in _question_number(question).split('.')
-    )
+def _question_label(question: Question) -> str:
+    """Return e.g. ``Q1.2 (Setup)``, or ``attendance`` for a named question."""
+    numbered = question.name.replace('.', '').isdigit()
+    label = f"Q{question.name}" if numbered else question.name
+    if question.title:
+        label += f" ({question.title.strip()})"
+    return label
 
 
 def question_breakdown(context: GradeContext) -> tuple[str, ...]:
     """Describe a student's score on each question, with grader comments.
 
-    Returns one ``Q<n> (<title>): <score>/<max>`` line per question, in
+    Returns one ``<question> (<title>): <score>/<max>`` line per question, in
     question order, each followed by that question's grader comments
     (indented). Questions without a score for this student show ``-``.
     Returns nothing if the student has no question scores.
     """
-    scores = {score.question_id: score for score in context.question_scores}
+    scores = {score.question: score for score in context.question_scores}
     if not scores:
         return ()
     lines = []
-    for question in sorted(context.questions, key=_question_sort_key):
-        label = f"Q{_question_number(question)}"
-        if question.title:
-            label += f" ({question.title.strip()})"
-        score = scores.get(question.id)
-        points = f"{score.score:g}" if score is not None else "-"
-        lines.append(f"{label}: {points}/{question.max_points:g}")
+    for question in sorted(context.questions, key=lambda item: item.position):
+        score = scores.get(question.name)
+        points = "-" if score is None or score.score is None \
+            else f"{score.score:g}"
+        if question.max_points is not None:
+            points += f"/{question.max_points:g}"
+        lines.append(f"{_question_label(question)}: {points}")
         if score is not None and score.comments and score.comments.strip():
             lines.extend(
                 f"  {line}" for line in score.comments.strip().splitlines()
@@ -577,7 +570,7 @@ class ClobberPolicy(Policy):
         if self._max_points is None:
             question_points: dict[str, float] = defaultdict(float)
             for question in self.course.get_rows(Question):
-                question_points[question.assignment_id] += question.max_points
+                question_points[question.assignment_id] += question.max_points or 0
             self._max_points = {
                 assignment.id: (
                     assignment.max_points

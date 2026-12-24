@@ -11,7 +11,8 @@ contain afterwards.
 > it raises. The examples below call `cm.save()` after each step.
 
 > **Commands.** Setting up a course is done with the `course` command (steps
-> 0 to 2). The rest is Python for now.
+> 0 to 2), and so are writing score scripts (step 5) and converting older
+> course data (`course migrate`, step 3). The rest is Python for now.
 
 ## 0. Create the course directory
 
@@ -24,7 +25,7 @@ course setup cpe487 --canvas-id 12345678
 ```
 cpe487/
 ├── course_config.py   # Canvas course ID, paths, policies
-├── data.xlsx          # course data, one sheet per table
+├── data.xlsx          # course data, with a sheet for each assignment
 └── exports/           # Gradescope exports go here
 ```
 
@@ -133,20 +134,27 @@ The two commands above are `cm.canvas.pull_sections()`,
 `cm.canvas.sync_assignments()`. The last one takes `dry_run=True` to only
 return the changes.
 
-### Converting a course.db from courseutils < 0.4
-
-Older versions kept the data in a sqlite file. Convert it once:
+### Converting data from an older courseutils
 
 ```sh
-uv run python examples/migrate_sqlite.py course.db course.xlsx --check-grades
+course migrate               # the current course's workbook
+course migrate data.xlsx     # any workbook
+course migrate course.db     # sqlite, courseutils < 0.4: creates course.xlsx
 ```
 
-- `course.db` is only read, never changed. Older databases are upgraded in
-  the copy as they are converted.
-- The script checks every table against the database. With
-  `--check-grades`, it also rebuilds grades with `policies.py` and lists
-  any that differ, without saving.
-- The top of `migrate_sqlite.py` lists the changes your own scripts need.
+- Opening an older workbook stops with a message until it is converted.
+- The new workbook only replaces the old one if all scores, grades, question
+  scores, comments and manual operations in it are the same. The original is
+  kept, e.g. as `data.v5.xlsx`.
+- Not carried over: rubric items, and Gradescope's submission IDs, view counts,
+  graders and tags. The command lists rubric data and columns you had added
+  to sheets that no longer exist. Columns added to `submissions` move to the
+  assignment sheets.
+- Formulas and charts that refer to the old `submissions`, `grades` or
+  `question_scores` sheets have to be redone.
+- In your own code, `Question` and `QuestionScore` now have the assignment ID
+  and question name instead of a question ID, and rubric items are gone from
+  `GradeContext`.
 
 ## 4. Configure grading policies
 
@@ -173,14 +181,19 @@ students/assignments) and `AdjustmentPolicy` (`Adjustment(points=...)` or
 
 **State:** unchanged. Registering policies doesn't write anything.
 
-## 5. Import Gradescope results
+## 5. Get the scores in
+
+Scores can come from Gradescope, a script, or your keyboard. Each way ends up
+in the assignment's sheet (see [Assignment sheets](#assignment-sheets)).
+
+### From Gradescope
 
 Download from Gradescope and name the files with the local assignment ID:
 
 | Gradescope export        | Save as                                       |
 |--------------------------|-----------------------------------------------|
 | "Download Grades" CSV    | `exports/scores-<id>.csv`                     |
-| "Export Evaluations" zip | unzip to `exports/evaluations-<id>/` (one `<q>_<title>.csv` per question) |
+| "Export Evaluations" zip | unzip to `exports/evaluations-<id>/` (one `<q>_<title>.csv` per question). Optional: without it there are no grader comments. |
 
 ```
 course/
@@ -197,45 +210,68 @@ skipped = cm.gradescope.load_assignment_data("hw0")
 cm.save()
 ```
 
-- **Tables filled in:**
-  - `submissions`, one per student;
-  - `questions` (`hw0_q1`, ...);
-  - `question_scores`;
-  - `rubric_items` (`hw0_q1_r0`, ...).
-- `rubric_items_applied` is replaced for this assignment.
+- **What is stored:** each student's score, status, lateness and submission
+  time, and the score and grader comments for each question. Question scores
+  already include Gradescope's adjustments.
 - **Score handling:**
-  - Ungraded submissions get `total_score = NULL`.
+  - Ungraded submissions get no score.
   - Missing submissions are kept with their status; grading treats them as 0.
 - **Students not on the roster:** their rows are skipped. A warning lists
   them, and `skipped` holds `{file, sid, name, email}` for each row.
   Usually the fix is to update the roster (step 0) and import again.
 
-Re-importing updates rows in place. It's safe to repeat after regrades.
+Re-importing is safe to repeat after regrades. `last_updated` only changes for
+students whose data did.
 
-### Data that didn't come from Gradescope
+### From a script
 
-To import scores from somewhere else (paper quizzes, another tool), write a
-scores CSV in the same format, with `Submission ID` set to `external`.
-Every column below must be present, though most can be blank:
+For an assignment that isn't one Gradescope assignment (split in parts,
+attendance, another tool), have a script put the scores together:
 
-```csv
-Name,SID,Email,1: Problem 1 (5.0 pts),2: Problem 2 (5.0 pts),Total Score,Max Points,Status,Submission ID,Submission Time,Lateness (H:M:S),View Count,Submission Count
-Ada Lovelace,12345678,ada@example.edu,4,5,9,10,Graded,external,,,,
+```sh
+course script lab1                 # writes scripts/scores_lab1.py
+python scripts/scores_lab1.py      # after adapting it; repeat as needed
 ```
 
-- `Status` must be `Graded`, `Ungraded` or `Missing`.
-- `Total Score` is the score that gets graded. Leave it blank for ungraded
-  work.
-- The question columns (`N: Title (P pts)`) are optional. They only fill in
-  `questions`.
-- The `evaluations-<id>/` folder must exist, but it can be empty. Per-question
-  scores, and with them the breakdown in grade comments, come only from
-  `N_Title.csv` evaluation files in it (same columns as a Gradescope
-  evaluation export).
+The script is yours, and courseutils has no say in how scores are calculated.
+As generated, it adds up two Gradescope assignments, uses the largest lateness
+of the submitted parts, and counts a missing part as 0 with a warning.
 
-`submissions.submission_id` is stored as text: a Gradescope ID, or
-`external`. It doesn't have to be unique: group members share their group's
-Gradescope ID, and any number of rows can be `external`.
+All a script or notebook has to do is hand over one record per student:
+
+```python
+cm.import_scores("lab1", [
+    {
+        "student": "ada@example.edu",     # email or SID
+        "score": 86.5,                    # None if ungraded
+        # everything below is optional
+        "status": "Graded",               # or Ungraded, Missing (counts as 0)
+        "lateness": "26:00:00",           # or a timedelta
+        "submitted": "2026-10-07 21:14",  # or a datetime
+        "questions": {
+            "attendance": 20,
+            "challenges": {"score": 66.5, "comments": "9 of 11 solved"},
+        },
+    },
+])
+cm.save()
+```
+
+- **`score` is what counts.** `questions` is a breakdown shown in the grade
+  comments. It isn't added up, so any rule can produce the score.
+- Questions can have any name. To give them titles, max points or an order,
+  pass `questions={"attendance": 20, "challenges": {"title": "Challenges",
+  "max_points": 80}}` as well. Questions left out of it are deleted.
+- A record replaces everything stored for its student. Other students stay as
+  they are.
+- Students not on the roster are skipped with a warning, and returned.
+- If any record has a mistake, nothing is stored.
+
+### By hand
+
+Type them in the assignment's sheet. Every student already has a row, and only
+`score` is needed. To add questions, list them in the `questions` sheet: their
+columns appear at the next save, or add them yourself with the exact names.
 
 ## 6. Record one-off decisions (manual operations)
 
@@ -250,6 +286,8 @@ cm.save()
   one.
 - Its `type` must be handled by a registered policy. A manual
   `score_adjustment` needs an `AdjustmentPolicy` registered.
+- It may be recorded before the student has a submission, and then waits for
+  one.
 - It can't share `(sid, assignment_id, priority)` with an operation a
   policy generates.
 
@@ -265,23 +303,24 @@ cm.save()
 1. Deletes all policy-generated operations and regenerates them from the
    current data.
 2. Starts every grade from the submission:
-   - `total_score`;
+   - `score`;
    - 0 if Missing;
    - NULL if Ungraded.
 3. Applies operations one priority level at a time, across all students. An
    operation sees the student's other grades as they stood at the start of
    its level. That's how a clobber at 50 sees exam scores after the
    adjustments at 30.
-4. Rewrites `grades`:
-   - `score`;
-   - `comments`: the score on each question with grader comments, then one
+4. Rewrites the grey columns of the assignment sheets:
+   - `grade`;
+   - `grade_comments`: the score on each question with grader comments, then one
      line per operation that changed the grade (see below);
    - `excused` (0/1).
 
 If anything fails, nothing is changed. Rebuild whenever imports, the roster,
 policies, or manual operations change.
 
-**State:** `grades` has one row per submission, and `grade_operations` holds
+**State:** every submission has a grade, `gradebook` shows them all, and
+`grade_operations` holds
 the regenerated operations plus your manual ones.
 
 Example `comments` for a homework with a late penalty:
@@ -293,8 +332,7 @@ Q2: 18/20
 Late penalty: 43 -> 34.4 points
 ```
 
-Questions come from the scores CSV and grader comments from the evaluation
-CSVs. A student with no question scores (e.g. Missing) gets only the
+A question with a name instead of a number is shown without the `Q`. A student with no question scores (e.g. Missing) gets only the
 operation lines.
 
 Inspect:
@@ -348,8 +386,35 @@ with load_config(find_config()).open() as cm:
 
 ## Working in Excel
 
-The workbook can be edited by hand between sessions. Each table is a sheet
-holding an Excel table with the column names in the first row.
+The workbook can be edited by hand between sessions. Each sheet holds an Excel
+table with the column names in the first row.
+
+### Assignment sheets
+
+Each assignment has a sheet named by its ID, with one row per student:
+
+| Columns | |
+|---|---|
+| `email`, `name`, `sid` | the student |
+| `grade`, `grade_comments`, `excused` | generated by `build_grades` (grey) |
+| `score`, `status`, `lateness`, `submitted` | before policies |
+| `last_updated` | when an import last changed the row |
+| `<question>`, `<question> comments` | two columns for every question |
+
+- **Email or SID:** either one is enough in a new row, also in
+  `grade_operations`. If they belong to different students, loading stops.
+  Emails and names are filled in from `students` at every save.
+- **Blank rows:** a student without a score, status, lateness or question score
+  has no submission.
+- **`last_updated`** doesn't notice edits in Excel. Clear the cell to set it to
+  the time of the next save.
+- `gradebook` shows the final grades of all assignments (`EX`: excused). It is
+  only written, so changes to it are lost.
+- Rename an assignment in Python, which renames it everywhere. Columns you
+  added to its sheet are not kept:
+  `cm.db_conn.execute("UPDATE assignments SET id = 'hw03' WHERE id = 'hw3'")`
+
+### Rules for all sheets
 
 - **Checked on load.** xlsx cannot enforce column types, so the workbook
   only guides entry. Text columns are formatted as text, so SIDs like
@@ -367,9 +432,9 @@ holding an Excel table with the column names in the first row.
   `students`) are kept, and stay attached to their row by primary key. Row
   order is kept too; new rows are added at the bottom.
 - **Generated data:**
-  - `grades` is rebuilt by `build_grades`, and `uploaded_grades` by uploads.
+  - `gradebook` is rewritten by every save, and `uploaded_grades` by uploads.
     They have grey tabs, are protected (unprotected only on purpose, no
-    password) and must not be edited.
+    password) and must not be edited. The same goes for grey columns.
   - In `grade_operations`, rows with a `policy` (grey italics) are
     regenerated. Add or edit only rows without one.
 - **Formulas** aren't allowed in table columns. In columns you add, they

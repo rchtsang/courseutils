@@ -6,9 +6,12 @@ from pathlib import Path
 from .errors import CourseDataError
 
 DB_SCHEMA_PATH = Path(__file__).parent / "schema.sql"
+# the last schema whose workbooks have a sheet per table
+LEGACY_SCHEMA_PATH = Path(__file__).parent / "schema_v5.sql"
+LEGACY_SCHEMA_VERSION = 5
 
 # Current schema version. ``schema.sql`` always describes this version.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # REAL values (scores, points, weights) are kept to this many decimals.
 # Arithmetic leaves float noise (e.g. 101.49999999999999), and xlsx
@@ -41,7 +44,7 @@ def _migrate_v3(db_conn: sql.Connection):
 
     SQLite cannot change a column type in place, so the table is rebuilt
     (https://sqlite.org/lang_altertable.html#otheralter). Foreign keys must
-    be off (see :func:`_migrate`) so rows in ``grades`` and
+    be off (see :func:`migrate`) so rows in ``grades`` and
     ``grade_operations`` are not cascade-deleted when the old table is
     dropped.
     """
@@ -151,6 +154,135 @@ def _migrate_v5(db_conn: sql.Connection):
         "ALTER TABLE assignment_groups_v5 RENAME TO assignment_groups")
 
 
+def _question_order(name: str) -> tuple:
+    """Sort key for Gradescope question numbers such as ``1.2``."""
+    return tuple(
+        (0, int(part), "") if part.isdigit() else (1, 0, part)
+        for part in name.split('.')
+    )
+
+
+def _migrate_v6(db_conn: sql.Connection):
+    """
+    Allow scores that do not come from Gradescope.
+
+    Questions are identified by assignment and name instead of an id, grades
+    and operations no longer need a submission, and data that only
+    Gradescope has (rubrics, submission ids, view counts) is dropped.
+    """
+    if 'name' in _columns(db_conn, 'questions'):
+        return
+    for column in ('submission_id', 'view_count', 'submission_count'):
+        db_conn.execute(f"ALTER TABLE submissions DROP COLUMN {column}")
+
+    references = """
+        FOREIGN KEY (sid) REFERENCES students (sid)
+          ON UPDATE CASCADE
+          ON DELETE CASCADE,
+        FOREIGN KEY (assignment_id) REFERENCES assignments (id)
+          ON UPDATE CASCADE
+          ON DELETE CASCADE
+    """
+    db_conn.execute(f"""
+        CREATE TABLE grades_v6 (
+          sid TEXT NOT NULL,
+          assignment_id TEXT NOT NULL,
+          score REAL,
+          comments TEXT,
+          excused INTEGER NOT NULL DEFAULT 0 CHECK (excused IN (0, 1)),
+          PRIMARY KEY (sid, assignment_id),
+          {references}
+        )
+    """)
+    db_conn.execute("""
+        INSERT INTO grades_v6 (sid, assignment_id, score, comments, excused)
+        SELECT sid, assignment_id, score, comments, excused FROM grades
+    """)
+    db_conn.execute("DROP TABLE grades")
+    db_conn.execute("ALTER TABLE grades_v6 RENAME TO grades")
+    db_conn.execute(f"""
+        CREATE TABLE grade_operations_v6 (
+          id INTEGER PRIMARY KEY,
+          sid TEXT NOT NULL,
+          assignment_id TEXT NOT NULL,
+          type TEXT NOT NULL,
+          priority INTEGER NOT NULL,
+          parameters TEXT NOT NULL DEFAULT '{{}}' CHECK (json_valid(parameters)),
+          policy TEXT,
+          UNIQUE (sid, assignment_id, priority),
+          {references}
+        )
+    """)
+    db_conn.execute("""
+        INSERT INTO grade_operations_v6
+          (id, sid, assignment_id, type, priority, parameters, policy)
+        SELECT id, sid, assignment_id, type, priority, parameters, policy
+        FROM grade_operations
+    """)
+    db_conn.execute("DROP TABLE grade_operations")
+    db_conn.execute("ALTER TABLE grade_operations_v6 RENAME TO grade_operations")
+
+    # ids were "<assignment_id>_q<number>"
+    questions = {}
+    for id, assignment_id, title, max_points in db_conn.execute(
+            "SELECT id, assignment_id, title, max_points FROM questions"):
+        name = id.removeprefix(f"{assignment_id}_q")
+        questions[id] = (assignment_id, name, title, max_points)
+    scores = [
+        (sid, *questions[question_id][:2], score, comments)
+        for sid, question_id, score, comments in db_conn.execute(
+            "SELECT sid, question_id, score, comments FROM question_scores")
+        # scores without a submission were never graded
+        if db_conn.execute(
+            "SELECT 1 FROM submissions WHERE sid = ? AND assignment_id = ?",
+            (sid, questions[question_id][0])).fetchone()
+    ]
+    for table in (
+        "rubric_items_applied", "rubric_items", "question_scores", "questions",
+    ):
+        db_conn.execute(f"DROP TABLE IF EXISTS {table}")
+    db_conn.execute("""
+        CREATE TABLE questions (
+          assignment_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          position INTEGER NOT NULL DEFAULT 0,
+          title TEXT,
+          max_points REAL,
+          PRIMARY KEY (assignment_id, name),
+          FOREIGN KEY (assignment_id) REFERENCES assignments (id)
+            ON UPDATE CASCADE
+            ON DELETE CASCADE
+        )
+    """)
+    db_conn.execute("""
+        CREATE TABLE question_scores (
+          sid TEXT NOT NULL,
+          assignment_id TEXT NOT NULL,
+          question TEXT NOT NULL,
+          score REAL,
+          comments TEXT,
+          PRIMARY KEY (sid, assignment_id, question),
+          FOREIGN KEY (sid, assignment_id)
+            REFERENCES submissions (sid, assignment_id)
+            ON UPDATE CASCADE
+            ON DELETE CASCADE,
+          FOREIGN KEY (assignment_id, question)
+            REFERENCES questions (assignment_id, name)
+            ON UPDATE CASCADE
+            ON DELETE CASCADE
+        )
+    """)
+    positions: dict[str, int] = {}
+    for assignment_id, name, title, max_points in sorted(
+            questions.values(), key=lambda q: (q[0], _question_order(q[1]))):
+        positions[assignment_id] = positions.get(assignment_id, 0) + 1
+        db_conn.execute(
+            "INSERT INTO questions VALUES (?, ?, ?, ?, ?)",
+            (assignment_id, name, positions[assignment_id], title, max_points))
+    db_conn.executemany(
+        "INSERT INTO question_scores VALUES (?, ?, ?, ?, ?)", scores)
+
+
 # Idempotent functions upgrading an existing database *to* each version.
 # Databases created before migrations existed are at version 1.
 MIGRATIONS: dict[int, Callable[[sql.Connection], None]] = {
@@ -158,23 +290,24 @@ MIGRATIONS: dict[int, Callable[[sql.Connection], None]] = {
     3: _migrate_v3,
     4: _migrate_v4,
     5: _migrate_v5,
+    6: _migrate_v6,
 }
 
 
-def _migrate(db_conn: sql.Connection):
+def migrate(db_conn: sql.Connection, target_version: int = SCHEMA_VERSION):
     """Apply pending migrations to an existing database in one transaction."""
     version = db_conn.execute("PRAGMA user_version").fetchone()[0]
-    if version >= SCHEMA_VERSION:
+    if version >= target_version:
         return
     if version < 1:
         raise RuntimeError(
             f"database has unknown schema version {version}; cannot migrate")
     # foreign_keys cannot change inside a transaction; it is turned back on
-    # by the schema script that open_sqlite_copy runs afterwards
+    # by the schema script below
     db_conn.execute("PRAGMA foreign_keys = OFF")
     db_conn.execute("BEGIN")
     try:
-        for target in range(version + 1, SCHEMA_VERSION + 1):
+        for target in range(version + 1, target_version + 1):
             MIGRATIONS[target](db_conn)
         violations = db_conn.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
@@ -182,15 +315,18 @@ def _migrate(db_conn: sql.Connection):
                 f"migration would leave {len(violations)} foreign key "
                 f"violations, e.g. {tuple(violations[0])}"
             )
-        db_conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        db_conn.execute(f"PRAGMA user_version = {target_version}")
     except Exception:
         db_conn.execute("ROLLBACK")
         raise
     db_conn.execute("COMMIT")
+    if target_version == SCHEMA_VERSION:
+        # create tables that are new
+        db_conn.executescript(_schema_script())
 
 
-def _schema_script() -> str:
-    with open(DB_SCHEMA_PATH, 'r') as f:
+def _schema_script(path: Path = DB_SCHEMA_PATH) -> str:
+    with open(path, 'r') as f:
         return f.read()
 
 
@@ -211,7 +347,18 @@ def create_db() -> sql.Connection:
     return db_conn
 
 
-def open_sqlite_copy(path: Path|str) -> sql.Connection:
+def create_legacy_db() -> sql.Connection:
+    """Create an empty in-memory database for data of older workbooks."""
+    db_conn = sql.connect(":memory:")
+    db_conn.row_factory = sql.Row
+    db_conn.executescript(_schema_script(LEGACY_SCHEMA_PATH))
+    db_conn.execute(f"PRAGMA user_version = {LEGACY_SCHEMA_VERSION}")
+    return db_conn
+
+
+def open_sqlite_copy(
+    path: Path|str, version: int = SCHEMA_VERSION,
+) -> sql.Connection:
     """
     Copy a legacy on-disk sqlite database into memory and migrate the copy.
 
@@ -219,7 +366,8 @@ def open_sqlite_copy(path: Path|str) -> sql.Connection:
     databases from courseutils < 0.4 into workbooks.
 
     :param      path:       path to the sqlite database file
-    :returns:   in-memory sqlite3.Connection at the current schema version
+    :param      version:    schema version to migrate the copy to
+    :returns:   in-memory sqlite3.Connection at that schema version
     """
     path = Path(path)
     if not path.is_file():
@@ -237,8 +385,7 @@ def open_sqlite_copy(path: Path|str) -> sql.Connection:
     ).fetchone()
     if not existing:
         raise CourseDataError(f"not a courseutils database: {path}")
-    _migrate(db_conn)
-    db_conn.executescript(_schema_script())
+    migrate(db_conn, version)
     return db_conn
 
 

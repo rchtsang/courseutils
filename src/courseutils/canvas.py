@@ -15,6 +15,7 @@ from .checks import check_weights
 from .db import round_real, savepoint, update_table
 from .errors import (
     CanvasError, CanvasTimeoutError, CourseDataError, EmptyRosterError)
+from .workbook import check_assignment_id
 
 STEVENS_SECTION_PTRN = re.compile(
     r"(?P<year>\d{4})"
@@ -872,6 +873,7 @@ class CanvasManager:
                                     due_at and lock_at are also stored locally
         :returns:   the Canvas assignment
         """
+        check_assignment_id(id)
         dates = [
             value.isoformat() if isinstance(value, datetime) else value
             for value in (kwargs.pop('due_at', None), kwargs.pop('lock_at', None))
