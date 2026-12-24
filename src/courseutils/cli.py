@@ -197,10 +197,10 @@ def script(
         help="Id in the assignments sheet.")],
 ):
     """
-    Write a Python script that puts the scores of an assignment together.
+    Write a Python script to fill in, which stores an assignment's scores.
 
-    For assignments that are not one Gradescope assignment: adapt the script
-    to read any files and calculate the scores, then run it.
+    It has no calculation of its own: read any files and work out the scores
+    as you like. The script documents the format they are stored in.
     """
     with open_course() as cm:
         if not cm.db_conn.execute(
@@ -212,8 +212,8 @@ def script(
         path = create_script(cm.root, assignment)
         console.print(f"[green]created[/]  {escape(str(path))}")
         console.print(
-            "Adapt it, then run it with Python to store the scores in the "
-            "workbook.")
+            "Fill in build_records(), then run it with Python to store the "
+            "scores in the workbook.")
 
 
 @app.command()

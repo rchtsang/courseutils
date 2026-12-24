@@ -1,11 +1,35 @@
+import doctest
+import inspect
 import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
 
-from courseutils import CourseManager
+from courseutils import CourseManager, scores
 from courseutils.errors import CourseDataError
 from courseutils.models import Question, QuestionScore, Submission
+
+
+class ImportFormatTests(unittest.TestCase):
+    """The documentation of the format, which is copied into scripts."""
+
+    def test_examples(self):
+        # they show every key of a record, so new ones have to be added
+        result = doctest.testmod(scores)
+        self.assertGreater(result.attempted, 10)
+        self.assertEqual(result.failed, 0)
+
+    def test_every_value_is_described(self):
+        for name in inspect.signature(scores.score_record).parameters:
+            self.assertRegex(scores.__doc__, rf"(?m)^{name}\n    \w")
+        for helper in (scores.question_score, scores.question_info):
+            for name in inspect.signature(helper).parameters:
+                self.assertRegex(scores.__doc__, rf"\b{name}\b")
+
+    def test_built_records_can_be_passed_again(self):
+        record = scores.score_record(
+            "s1", 5, lateness=timedelta(hours=1), questions={"a": 1})
+        self.assertEqual(scores.score_record(**record), record)
 
 
 class ImportScoresTests(unittest.TestCase):
@@ -49,6 +73,18 @@ class ImportScoresTests(unittest.TestCase):
             ("s1", "lab1", "intro", 1.0, None)])
         self.assertEqual(self.cm.get_rows(Question), [
             ("lab1", "intro", 1, None, None), ("lab1", "2", 2, None, None)])
+
+    def test_blank_values_from_pandas(self):
+        nan = float("nan")
+        self.cm.import_scores("lab1", [{
+            "student": "s1", "score": nan, "status": nan, "lateness": nan,
+            "submitted": nan, "questions": {
+                "a": {"score": 1, "comments": nan}, "b": nan},
+        }])
+        self.assertEqual(
+            self.submissions()["s1"][2:6], (None, "Ungraded", "", ""))
+        self.assertEqual(
+            self.cm.get_rows(QuestionScore), [("s1", "lab1", "a", 1, None)])
 
     def test_last_updated_only_changes_with_the_data(self):
         records = [
@@ -96,7 +132,10 @@ class ImportScoresTests(unittest.TestCase):
     def test_invalid_input_stores_nothing(self):
         good = {"student": "s1", "score": 1, "questions": {"a": 1}}
         for record, message in (
-            ({"student": "s2"}, "has no score"),
+            ({"student": "s2"}, "record 2 has no score"),
+            ("s2", "must be a mapping"),
+            ({"student": "s2", "score": 1, "questions": {"a": {"points": 1}}},
+             "question a has unknown keys"),
             ({"student": "s2", "scroe": 1}, "unknown keys"),
             ({"student": "s2", "score": "A"}, "must be a number"),
             ({"student": "s2", "score": 1, "status": "Done"}, "status must be"),

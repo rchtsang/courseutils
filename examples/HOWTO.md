@@ -225,46 +225,36 @@ students whose data did.
 
 ### From a script
 
-For an assignment that isn't one Gradescope assignment (split in parts,
-attendance, another tool), have a script put the scores together:
+For any other source, or an assignment that isn't exactly one Gradescope
+assignment, write a script:
 
 ```sh
-course script lab1                 # writes scripts/scores_lab1.py
-python scripts/scores_lab1.py      # after adapting it; repeat as needed
+course script hw1                 # writes scripts/scores_hw1.py
+python scripts/scores_hw1.py      # after filling it in; repeat as needed
 ```
 
-The script is yours, and courseutils has no say in how scores are calculated.
-As generated, it adds up two Gradescope assignments, uses the largest lateness
-of the submitted parts, and counts a missing part as 0 with a warning.
+You fill in one function, `build_records()`. Where the scores come from and how
+they are calculated is up to you. The top of the script documents the whole
+format, and so does `python -m pydoc courseutils.scores`.
 
-All a script or notebook has to do is hand over one record per student:
+The same works from a notebook:
 
 ```python
-cm.import_scores("lab1", [
-    {
-        "student": "ada@example.edu",     # email or SID
-        "score": 86.5,                    # None if ungraded
-        # everything below is optional
-        "status": "Graded",               # or Ungraded, Missing (counts as 0)
-        "lateness": "26:00:00",           # or a timedelta
-        "submitted": "2026-10-07 21:14",  # or a datetime
-        "questions": {
-            "attendance": 20,
-            "challenges": {"score": 66.5, "comments": "9 of 11 solved"},
-        },
-    },
+from courseutils.scores import question_score, score_record
+
+cm.import_scores("hw1", [
+    score_record("ada@example.edu", 86.5, lateness="26:00:00", questions={
+        "setup": 42,
+        "essay": question_score(44.5, comments="missing units"),
+    }),
 ])
 cm.save()
 ```
 
 - **`score` is what counts.** `questions` is a breakdown shown in the grade
   comments. It isn't added up, so any rule can produce the score.
-- Questions can have any name. To give them titles, max points or an order,
-  pass `questions={"attendance": 20, "challenges": {"title": "Challenges",
-  "max_points": 80}}` as well. Questions left out of it are deleted.
-- A record replaces everything stored for its student. Other students stay as
-  they are.
-- Students not on the roster are skipped with a warning, and returned.
+- `cm.gradescope.process_scores(path, "hw1")` reads a Gradescope export
+  without storing it, for scripts that need one.
 - If any record has a mistake, nothing is stored.
 
 ### By hand

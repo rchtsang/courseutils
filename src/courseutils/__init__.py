@@ -143,36 +143,20 @@ class CourseManager:
         """
         Store scores of an assignment, wherever they come from.
 
-        A record describes one student::
+        ``help(courseutils.scores)`` documents the format of the records and
+        questions, and has functions that build them. In short::
 
-            {
-                "student": "ada@example.edu",  # or the sid
-                "score": 86.5,                 # None if ungraded
-                # optional:
-                "status": "Graded",            # Ungraded, or Missing
-                "lateness": "26:00:00",        # or a timedelta
-                "submitted": "2026-10-07 21:14",  # or a datetime
-                "questions": {
-                    "1": 42,
-                    "2": {"score": 44.5, "comments": "missing units"},
-                },
-            }
-
-        The score is what counts; question scores only explain it in the
-        grade comments. A record replaces everything stored for its student,
-        and other students are not changed. ``last_updated`` is only set for
-        students whose data is different. If anything is wrong with a record,
-        nothing is stored.
+            cm.import_scores("hw1", [
+                score_record("ada@example.edu", 86.5, questions={"essay": 40}),
+            ])
 
         :param assignment_id:  local assignment ID
-        :param records:        one mapping per student
-        :param questions:      optional description of all questions, in
-            order: their max points, or a mapping with ``title`` and
-            ``max_points``. Questions that are not listed are deleted. If
-            omitted, new questions in the records are added without either.
+        :param records:        one record per student
+        :param questions:      optional description of all questions, in order
         :returns: students who are not in the roster. They are skipped, with a
             warning.
-        :raises CourseDataError: if the assignment or a record is invalid
+        :raises CourseDataError: if the assignment or a record is invalid.
+            Nothing is stored.
         """
         return import_scores(self.db_conn, assignment_id, records, questions)
 

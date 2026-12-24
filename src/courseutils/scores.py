@@ -1,12 +1,117 @@
-"""Store scores from any source, see :meth:`CourseManager.import_scores`."""
+"""
+Import format
+=============
 
+    cm.import_scores(assignment_id, records, questions)
+
+``records`` is a list with one record per student, and ``questions`` is an
+optional description of the questions. Both are plain data. These functions
+build it, and raise an error right away if a value is not valid:
+
+>>> from courseutils.scores import question_info, question_score, score_record
+
+Records
+-------
+
+>>> score_record(
+...     "ada@example.edu",
+...     86.5,
+...     status="Graded",
+...     lateness="26:00:00",
+...     submitted="2026-10-07 21:14",
+...     questions={
+...         "setup": 42,
+...         "essay": question_score(44.5, comments="missing units"),
+...     },
+... )  # doctest: +NORMALIZE_WHITESPACE
+{'student': 'ada@example.edu',
+ 'score': 86.5,
+ 'status': 'Graded',
+ 'lateness': '26:00:00',
+ 'submitted': '2026-10-07 21:14',
+ 'questions': {'setup': {'score': 42.0, 'comments': None},
+               'essay': {'score': 44.5, 'comments': 'missing units'}}}
+
+student
+    Email or sid. Students who are not in the roster are skipped, with a
+    warning.
+score
+    The score of the whole assignment, or None if it is not graded yet. It is
+    stored as given: it is never calculated from the questions.
+status
+    Graded, Ungraded, or Missing (nothing was submitted). A missing
+    submission without a score gets a grade of 0. By default Graded if there
+    is a score, otherwise Ungraded.
+lateness
+    How late it was submitted, as H:M:S (hours can be more than 24) or a
+    timedelta. By default blank, which counts as on time.
+submitted
+    When it was submitted: a datetime, or any text. Only for your information.
+questions
+    Scores by question, to explain the score in the grade comments. A question
+    is anything you want to list, and can have any name. Give its score, or
+    use question_score() to add comments for the student.
+
+Only the student and the score are required:
+
+>>> score_record("12345678", None)  # doctest: +NORMALIZE_WHITESPACE
+{'student': '12345678', 'score': None, 'status': 'Ungraded', 'lateness': '',
+ 'submitted': '', 'questions': {}}
+
+Other types are converted. None, "" and NaN (from pandas) all mean blank, and
+blank questions are left out:
+
+>>> from datetime import datetime, timedelta
+>>> score_record(
+...     12345678,
+...     "9.504",
+...     lateness=timedelta(days=1, hours=2),
+...     submitted=datetime(2026, 10, 7, 21, 14),
+...     questions={1: True, 2: float("nan")},
+... )  # doctest: +NORMALIZE_WHITESPACE
+{'student': '12345678', 'score': 9.5, 'status': 'Graded',
+ 'lateness': '26:00:00', 'submitted': '2026-10-07T21:14:00',
+ 'questions': {'1': {'score': 1.0, 'comments': None}}}
+
+>>> score_record("ada@example.edu", 5, status="Late")
+Traceback (most recent call last):
+courseutils.errors.CourseDataError: ada@example.edu: status must be one of Graded, Ungraded, Missing: 'Late'
+
+Questions
+---------
+
+Optional. Max points and titles are shown in the grade comments, in the order
+given here:
+
+>>> questions = {
+...     "setup": 50,
+...     "essay": question_info(title="Short essay", max_points=50),
+... }
+>>> questions["essay"]
+{'title': 'Short essay', 'max_points': 50.0}
+
+A number is short for ``question_info(max_points=...)``. If given, all
+questions must be listed, and questions stored earlier that are not are
+deleted. If omitted, new questions are added in the order they are found.
+
+What an import changes
+----------------------
+
+- A record replaces everything stored for its student and assignment. Other
+  students keep what they have.
+- Importing the same data again changes nothing: ``last_updated`` is only set
+  for students whose data is different.
+- If anything is wrong, nothing is stored.
+"""
+
+import inspect
 import math
 import re
 import sqlite3 as sql
 import warnings
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 from .db import round_real, savepoint
 from .errors import CourseDataError
@@ -14,27 +119,22 @@ from .workbook import (
     StudentIndex, check_lateness, check_question_names, format_timedelta)
 
 STATUSES = ("Graded", "Ungraded", "Missing")
-RECORD_KEYS = {
-    "student", "score", "status", "lateness", "submitted", "questions"}
 SCRIPT_TEMPLATE_PATH = Path(__file__).parent / "scores_script.py.template"
 
 
-def _check_keys(what: str, data: object, allowed: set[str]):
-    if not isinstance(data, Mapping):
-        raise CourseDataError(f"{what} must be a mapping: {data!r}")
-    if unknown := [key for key in data if key not in allowed]:
-        raise CourseDataError(
-            f"{what} has unknown keys {unknown}; expected {sorted(allowed)}")
+def _is_blank(value: object) -> bool:
+    # NaN and pandas' NaT are not equal to themselves
+    return value is None or value == "" or value != value
 
 
 def _number(what: str, value: object) -> float | None:
-    if value is None or value == "":
+    if _is_blank(value):
         return None
     try:
         number = float(value)
     except (TypeError, ValueError):
         raise CourseDataError(f"{what} must be a number: {value!r}") from None
-    if math.isnan(number):  # how pandas represents a missing value
+    if math.isnan(number):
         return None
     if math.isinf(number):
         raise CourseDataError(f"{what} must be finite")
@@ -42,57 +142,101 @@ def _number(what: str, value: object) -> float | None:
 
 
 def _text(value: object) -> str | None:
-    if value is None:
+    if _is_blank(value):
         return None
     # line endings as they are read back from a workbook
-    return str(value).replace("\r\n", "\n").replace("\r", "\n") or None
+    return str(value).replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _submission(what: str, record: Mapping[str, object]) -> dict[str, object]:
-    """Return the ``submissions`` columns of a record."""
-    score = _number(f"{what}: score", record["score"])
-    status = record.get("status") or ("Ungraded" if score is None else "Graded")
+def _apply(what: str, helper: Callable[..., dict], data: object) -> dict:
+    """Check a plain mapping by passing it to the function that builds it."""
+    if not isinstance(data, Mapping):
+        raise CourseDataError(f"{what} must be a mapping: {data!r}")
+    parameters = inspect.signature(helper).parameters
+    if unknown := [key for key in data if key not in parameters]:
+        raise CourseDataError(
+            f"{what} has unknown keys {unknown}; expected {list(parameters)}")
+    for name, parameter in parameters.items():
+        if parameter.default is parameter.empty and name not in data:
+            raise CourseDataError(f"{what} has no {name}: {dict(data)}")
+    try:
+        return helper(**data)
+    except CourseDataError as error:
+        raise CourseDataError(f"{what}: {error}") from None
+
+
+def question_score(
+    score: float | None = None, comments: str | None = None,
+) -> dict[str, object]:
+    """Return a student's score on a question, with comments for them."""
+    return {"score": _number("score", score), "comments": _text(comments)}
+
+
+def question_info(
+    title: str | None = None, max_points: float | None = None,
+) -> dict[str, object]:
+    """Return the description of a question."""
+    return {
+        "title": _text(title), "max_points": _number("max_points", max_points)}
+
+
+def score_record(
+    student: str,
+    score: float | None,
+    *,
+    status: str | None = None,
+    lateness: str | timedelta | None = None,
+    submitted: str | date | None = None,
+    questions: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """
+    Return the record of one student for ``import_scores``.
+
+    See ``help(courseutils.scores)`` for what each value means.
+
+    :raises CourseDataError: if a value is not valid
+    """
+    student = str(student).strip()
+    score = _number(f"{student}: score", score)
+    if _is_blank(status):
+        status = "Ungraded" if score is None else "Graded"
     if status not in STATUSES:
         raise CourseDataError(
-            f"{what}: status must be one of {', '.join(STATUSES)}: {status!r}")
-    lateness = record.get("lateness")
-    if lateness is None:
+            f"{student}: status must be one of {', '.join(STATUSES)}: {status!r}")
+    if _is_blank(lateness):
         lateness = ""
-    if isinstance(lateness, timedelta):
+    elif isinstance(lateness, timedelta):
         lateness = format_timedelta(lateness)
     try:
         check_lateness(lateness)
-    except (ValueError, AttributeError, TypeError) as error:
-        raise CourseDataError(f"{what}: {error}") from None
-    submitted = record.get("submitted") or ""
-    if isinstance(submitted, date):
+    except (ValueError, AttributeError, TypeError):
+        raise CourseDataError(
+            f"{student}: lateness must look like 26:00:00 (H:M:S), or be a "
+            f"timedelta: {lateness!r}") from None
+    if _is_blank(submitted):
+        submitted = ""
+    elif isinstance(submitted, date):
         submitted = submitted.isoformat()
+    if questions is None:
+        questions = {}
+    if not isinstance(questions, Mapping):
+        raise CourseDataError(
+            f"{student}: questions must be a mapping: {questions!r}")
+    scores = {}
+    for name, value in questions.items():
+        if not isinstance(value, Mapping):
+            value = {"score": value}
+        value = _apply(f"{student}: question {name}", question_score, value)
+        if any(item is not None for item in value.values()):
+            scores[str(name)] = value
     return {
-        "total_score": score,
+        "student": student,
+        "score": score,
         "status": status,
-        "submission_time": str(submitted),
         "lateness": lateness,
+        "submitted": str(submitted),
+        "questions": scores,
     }
-
-
-def _question_scores(
-    what: str, scores: object,
-) -> dict[str, tuple[float | None, str | None]]:
-    """Return ``(score, comments)`` by question, without blank ones."""
-    if not isinstance(scores, Mapping):
-        raise CourseDataError(f"{what}: questions must be a mapping: {scores!r}")
-    result = {}
-    for name, value in scores.items():
-        where = f"{what}: question {name}"
-        comments = None
-        if isinstance(value, Mapping):
-            _check_keys(where, value, {"score", "comments"})
-            comments = _text(value.get("comments"))
-            value = value.get("score")
-        score = _number(where, value)
-        if score is not None or comments is not None:
-            result[str(name)] = (score, comments)
-    return result
 
 
 def _store_questions(
@@ -125,15 +269,12 @@ def _store_questions(
             f"{assignment_id}: questions must be a mapping: {questions!r}")
     rows = []
     for position, (name, value) in enumerate(questions.items(), start=1):
-        what = f"{assignment_id}: question {name}"
-        title = None
-        if isinstance(value, Mapping):
-            _check_keys(what, value, {"title", "max_points"})
-            title = _text(value.get("title"))
-            value = value.get("max_points")
+        if not isinstance(value, Mapping):
+            value = {"max_points": value}
+        info = _apply(f"{assignment_id}: question {name}", question_info, value)
         rows.append((
-            assignment_id, str(name), position, title,
-            _number(f"{what}: max_points", value)))
+            assignment_id, str(name), position,
+            info["title"], info["max_points"]))
     names = [row[1] for row in rows]
     check_question_names(assignment_id, names)
     if unknown := [name for name in used if name not in names]:
@@ -159,7 +300,29 @@ def import_scores(
     records: Iterable[Mapping[str, object]],
     questions: Mapping[str, object] | None = None,
 ) -> list[str]:
-    """See :meth:`courseutils.CourseManager.import_scores`."""
+    """
+    See :meth:`courseutils.CourseManager.import_scores`.
+
+    >>> from courseutils.db import create_db
+    >>> db_conn = create_db()
+    >>> _ = db_conn.executescript('''
+    ...     INSERT INTO students VALUES
+    ...       ('s1', 1, 'Lovelace, Ada', 'Ada Lovelace', 'ada@example.edu',
+    ...        NULL, NULL, 'enrolled');
+    ...     INSERT INTO assignments (id, type) VALUES ('hw1', 'homework');
+    ... ''')
+    >>> import_scores(db_conn, "hw1", [
+    ...     score_record("ada@example.edu", 9, questions={
+    ...         "a": 4, "b": question_score(5, "well done")}),
+    ... ], {"a": 5, "b": question_info("Proof", 5)})
+    []
+    >>> tuple(db_conn.execute(
+    ...     "SELECT sid, total_score, status FROM submissions").fetchone())
+    ('s1', 9.0, 'Graded')
+    >>> [tuple(row) for row in db_conn.execute(
+    ...     "SELECT question, score, comments FROM question_scores")]
+    [('a', 4.0, None), ('b', 5.0, 'well done')]
+    """
     if not db_conn.execute(
             "SELECT 1 FROM assignments WHERE id = ?", (assignment_id,)).fetchone():
         raise CourseDataError(
@@ -167,25 +330,30 @@ def import_scores(
             "it to the workbook before importing its scores")
 
     students = StudentIndex(db_conn)
-    data: dict[str, tuple[dict, dict]] = {}
+    data: dict[str, tuple[dict, dict]] = {}  # submission, question scores
     skipped = []
     for number, record in enumerate(records, start=1):
         what = f"{assignment_id} record {number}"
-        _check_keys(what, record, RECORD_KEYS)
-        if missing := {"student", "score"} - set(record):
-            raise CourseDataError(f"{what} has no {', '.join(sorted(missing))}")
-        what += f" ({record['student']})"
-        parsed = (
-            _submission(what, record),
-            _question_scores(what, record.get("questions") or {}),
-        )
-        sid = students.find(record["student"])
+        record = _apply(what, score_record, record)
+        student = record["student"]
+        sid = students.find(student)
         if sid is None:
-            skipped.append(str(record["student"]))
+            skipped.append(student)
         elif sid in data:
-            raise CourseDataError(f"{what}: the student has two records")
+            raise CourseDataError(f"{what}: {student} has two records")
         else:
-            data[sid] = parsed
+            data[sid] = (
+                {
+                    "total_score": record["score"],
+                    "status": record["status"],
+                    "submission_time": record["submitted"],
+                    "lateness": record["lateness"],
+                },
+                {
+                    name: (value["score"], value["comments"])
+                    for name, value in record["questions"].items()
+                },
+            )
 
     now = datetime.now().isoformat(timespec="seconds")
     with savepoint(db_conn, "import_scores"):
@@ -235,7 +403,9 @@ def import_scores(
 
 def create_script(root: Path, assignment_id: str) -> Path:
     """
-    Write a script that puts an assignment's scores together, to be adapted.
+    Write a script to fill in, which stores an assignment's scores.
+
+    It contains the documentation of the import format from this module.
 
     :param root:  course directory
     :returns: the script, ``scripts/scores_<assignment_id>.py``
@@ -246,10 +416,12 @@ def create_script(root: Path, assignment_id: str) -> Path:
             f"assignment id {assignment_id!r} cannot be used in a file name")
     path = Path(root) / "scripts" / f"scores_{assignment_id}.py"
     text = SCRIPT_TEMPLATE_PATH.read_text(encoding="utf-8")
+    text = text.replace("__IMPORT_FORMAT__", inspect.cleandoc(__doc__))
+    text = text.replace("__ASSIGNMENT_ID__", assignment_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with open(path, "x", encoding="utf-8") as file:
-            file.write(text.replace("__ASSIGNMENT_ID__", assignment_id))
+            file.write(text)
     except FileExistsError:
         raise CourseDataError(
             f"{path} already exists; delete or rename it to start over") from None

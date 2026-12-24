@@ -1,7 +1,9 @@
 """Run whole commands against a fake Canvas server."""
 
+import ast
 import io
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -17,7 +19,7 @@ from canvasapi.course import Course
 from rich.console import Console
 from test_canvas import FakeAssignmentServer, FakeResponse
 
-from courseutils import cli
+from courseutils import cli, scores
 from courseutils.config import CONFIG_NAME, load_config
 
 
@@ -303,7 +305,7 @@ class CliTests(unittest.TestCase):
         with patch.dict('os.environ', clear=True):
             self.assertIn('could not be checked', self.ok('status'))
 
-    def test_script_combines_scores(self):
+    def test_script(self):
         self.setup_course()
         self.fill_in()
         self.assertIn("not in the assignments sheet", self.run_cli('script', 'hw9')[1])
@@ -312,34 +314,37 @@ class CliTests(unittest.TestCase):
 
         script = self.course / 'scripts' / 'scores_hw1.py'
         self.assertIn("already exists", self.run_cli('script', 'hw1')[1])
-        header = ("Name,SID,Email,1: A (10.0 pts),Total Score,Max Points,Status,"
-                  "Submission ID,Submission Time,Lateness (H:M:S),View Count,"
-                  "Submission Count\n")
-        exports = self.course / 'exports'
-        (exports / 'scores-hw1-part1.csv').write_text(
-            header
-            + "User 1,s1,s1@example.edu,8,8,10,Graded,5,2026-01-01,1:00:00,1,1\n"
-            + "User 2,s2,S2@example.edu,9,9,10,Graded,6,2026-01-01,0:00:00,1,1\n")
-        (exports / 'scores-hw1-part2.csv').write_text(
-            header
-            + "User 1,s1,s1@example.edu,5,5,10,Graded,7,2026-01-02,26:00:00,1,1\n"
-            + "User 2,s2,s2@example.edu,,,10,Missing,,,,,\n")
-        # from another directory, as its own process
-        result = subprocess.run(
-            [sys.executable, str(script)], cwd=self.root,
-            capture_output=True, text=True)
+        text = script.read_text()
+        self.assertIn(scores.__doc__.strip(), ast.get_docstring(ast.parse(text)))
+        self.assertNotIn("__", re.sub(r"__(name|main|file)__", "", text))
+
+        def run():
+            # from another directory, as its own process
+            return subprocess.run(
+                [sys.executable, str(script)], cwd=self.root,
+                capture_output=True, text=True)
+
+        before = self.workbook.read_bytes()
+        self.assertIn("fill in build_records() first", run().stderr)
+        self.assertEqual(self.workbook.read_bytes(), before)
+
+        placeholder = '''raise NotImplementedError("fill in build_records() first")'''
+        self.assertIn(placeholder, text)
+        script.write_text(text.replace(placeholder, """return [
+        score_record(student.email, 8, questions={
+            "a": question_score(3, comments="see notes")})
+        for student in cm.get_rows(Student)
+    ]""").replace("QUESTIONS = None", "QUESTIONS = {'a': question_info('A', 5)}"))
+        result = run()
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("s2@example.edu: part2 not submitted", result.stderr)
+        self.assertIn("hw1: stored 2 record(s)", result.stdout)
         self.assertEqual(
-            self.rows("SELECT sid, total_score, status, lateness"
-                      " FROM submissions ORDER BY sid"),
-            [('s1', 13, 'Graded', '26:00:00'), ('s2', 9, 'Graded', '0:00:00')])
+            self.rows("SELECT sid, total_score FROM submissions ORDER BY sid"),
+            [('s1', 8), ('s2', 8)])
         self.assertEqual(
-            self.rows("SELECT sid, question, score, comments"
-                      " FROM question_scores ORDER BY sid, question"),
-            [('s1', 'part1', 8, None), ('s1', 'part2', 5, None),
-             ('s2', 'part1', 9, None), ('s2', 'part2', 0, 'not submitted')])
+            self.rows("SELECT DISTINCT question, score, comments FROM question_scores"),
+            [('a', 3, 'see notes')])
 
     def test_migrate(self):
         self.setup_course()
