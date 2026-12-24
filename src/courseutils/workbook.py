@@ -24,8 +24,10 @@ Other things to know when editing a workbook by hand:
   but anything openpyxl cannot read (shapes, form controls, slicers, images
   without Pillow, ...) is dropped from every sheet. See "What a save keeps"
   in examples/HOWTO.md. The previous file is kept as ``<name>.bak``.
+- If a save fails, the data goes to ``<name>.unsaved`` instead.
 """
 
+import hashlib
 import os
 import re
 import shutil
@@ -47,6 +49,7 @@ from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from . import db
+from .errors import CourseDataError, CourseUtilsError
 
 # Tables in foreign key dependency order (parents first).
 TABLE_ORDER = (
@@ -70,6 +73,31 @@ GENERATED_TABLES = frozenset({"grades"})
 SCHEMA_VERSION_PROPERTY = "courseutils_schema_version"
 EXCEL_MAX_ROW = 1048576
 EXCEL_MAX_CELL_TEXT = 32767
+# added to the workbook's file name when it cannot be saved in place
+RECOVERY_SUFFIX = ".unsaved"
+# sheets filled in by hand before a course is initialized
+SETUP_TABLES = frozenset(
+    {"sections", "lab_sections", "assignments", "assignment_groups"})
+SETUP_TAB_COLOR = "70AD47"
+_DATE_HELP = (
+    "e.g. 2026-09-23 23:59, in the course's time zone. Without a time: the "
+    "end of that day. Blank leaves the date on Canvas as it is."
+)
+# extra explanation in the header notes of columns filled in by hand
+COLUMN_HELP = {
+    ("sections", "id"): "Canvas section id. May be left blank: it is looked up by name.",
+    ("sections", "name"): "exactly as on Canvas, e.g. 2026F CPE 487-A",
+    ("lab_sections", "id"): "Canvas section id. May be left blank: it is looked up by name.",
+    ("lab_sections", "name"): "exactly as on Canvas, e.g. 2026F CPE 487-LA",
+    ("assignments", "id"): "Short name such as hw1. It is the title on Canvas "
+        "and part of Gradescope export file names.",
+    ("assignments", "canvas_id"): "Leave blank: filled in when synced to Canvas.",
+    ("assignments", "title"): "Description for your own use; not sent to Canvas.",
+    ("assignments", "due_at"): _DATE_HELP,
+    ("assignments", "lock_at"): "Last day for late work, " + _DATE_HELP,
+    ("assignment_groups", "canvas_id"): "Leave blank: filled in when synced to Canvas.",
+    ("assignment_groups", "weight"): "percent of the final grade, e.g. 20",
+}
 # marks data validations created by courseutils, so they can be replaced
 VALIDATION_TITLE = "courseutils"
 NOTE_AUTHOR = "courseutils"
@@ -81,7 +109,7 @@ GENERATED_ROW_FONT = Font(italic=True, color="808080")
 MAX_REPORTED_ERRORS = 50
 
 
-class WorkbookError(ValueError):
+class WorkbookError(CourseDataError):
     """A workbook does not satisfy the course schema."""
 
     def __init__(self, path: Path, errors: list[str]):
@@ -95,7 +123,19 @@ class WorkbookError(ValueError):
         )
 
 
-class WorkbookConflictError(RuntimeError):
+class WorkbookSaveError(CourseUtilsError, RuntimeError):
+    """
+    The workbook file could not be written.
+
+    ``recovery_path`` is the file the data was saved to instead, if any.
+    """
+
+    def __init__(self, message: str, recovery_path: Path | None = None):
+        super().__init__(message)
+        self.recovery_path = recovery_path
+
+
+class WorkbookConflictError(WorkbookSaveError):
     """The workbook file changed or is open elsewhere since it was loaded."""
 
 
@@ -262,12 +302,18 @@ def _is_formula(cell) -> bool:
         cell.value, (ArrayFormula, DataTableFormula))
 
 
-def _file_stamp(path: Path) -> tuple[int, int] | None:
+def _file_stamp(path: Path) -> str | None:
+    """
+    Identify the contents of a file, or None if it does not exist.
+
+    Contents are hashed because modification times are unreliable on
+    mounted drives: they can change while the data does not.
+    """
     try:
-        stat = path.stat()
+        with open(path, "rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
     except FileNotFoundError:
         return None
-    return (stat.st_mtime_ns, stat.st_size)
 
 
 # value and openpyxl data type of a cell in an extra column
@@ -298,13 +344,15 @@ class CourseWorkbook:
         conn: sql.Connection,
         workbook: openpyxl.Workbook | None = None,
         sheets: dict[str, _SheetState] | None = None,
-        stamp: tuple[int, int] | None = None,
+        stamp: str | None = None,
     ):
         self.path = Path(path)
         self.conn = conn
         self.workbook = workbook
         self.sheets = sheets if sheets is not None else {}
         self.stamp = stamp
+        # where the last failed save went
+        self.recovery_path: Path | None = None
 
     # -- loading -------------------------------------------------------------
 
@@ -349,14 +397,18 @@ class CourseWorkbook:
         """
         Commit the database and write it to the workbook file atomically.
 
-        The previous file is kept as ``<name>.bak``.
+        The previous file is kept as ``<name>.bak``. If the file cannot be
+        written, or saving could overwrite someone's edits, the data is
+        saved to ``<name>.unsaved`` next to it instead (or in the home
+        directory, if that fails too) and an error is raised.
 
-        :param force:  save even if the file changed on disk since it was
+        :param force:  save even if the file's contents changed since it was
                        loaded or last saved, or Excel appears to have it open
         :raises WorkbookConflictError: if the file changed or is open
+        :raises WorkbookSaveError: if the file could not be written
+        :raises WorkbookError: if the data does not fit in a workbook; it is
+            not saved anywhere
         """
-        if not force:
-            self.check_conflicts()
         self.conn.commit()
 
         if self.workbook is None:
@@ -381,19 +433,65 @@ class CourseWorkbook:
         props.append(IntProperty(
             name=SCHEMA_VERSION_PROPERTY, value=db.SCHEMA_VERSION))
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if not force:
+                self.check_conflicts()
+            self._write(self.path, backup=True)
+        except WorkbookConflictError as error:
+            message, self.recovery_path = self._save_recovery(str(error))
+            raise WorkbookConflictError(message, self.recovery_path) from error
+        except OSError as error:
+            message, self.recovery_path = self._save_recovery(
+                f"could not save {self.path}: {error}")
+            raise WorkbookSaveError(message, self.recovery_path) from error
+        self.stamp = _file_stamp(self.path)
+        if self.recovery_path is not None:
+            # superseded by the file just saved
+            self.recovery_path.unlink(missing_ok=True)
+            self.recovery_path = None
+
+    def _write(self, path: Path, backup: bool = False):
+        """Write the workbook to a file atomically."""
+        path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(
-            dir=self.path.parent, prefix=f".{self.path.stem}.", suffix=".xlsx")
+            dir=path.parent, prefix=f".{self.path.stem}.", suffix=".xlsx")
         os.close(fd)
         try:
             self.workbook.save(tmp)
-            if self.path.exists():
-                shutil.copy2(self.path, self.path.with_name(self.path.name + ".bak"))
-            os.replace(tmp, self.path)
+            if backup and path.exists():
+                shutil.copy2(path, path.with_name(path.name + ".bak"))
+            os.replace(tmp, path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
-        self.stamp = _file_stamp(self.path)
+
+    def _save_recovery(self, problem: str) -> tuple[str, Path | None]:
+        """
+        Save next to a workbook that could not be saved.
+
+        :returns: the problem followed by where the data went, and that path
+        """
+        problems = [problem]
+        for directory in (self.path.parent, Path.home()):
+            path = self.recovery_path
+            if path is None or path.parent != directory:
+                path = directory / (self.path.name + RECOVERY_SUFFIX)
+                number = 2
+                while path.exists():  # from an earlier session
+                    path = directory / (
+                        f"{self.path.name}{RECOVERY_SUFFIX}{number}")
+                    number += 1
+            try:
+                self._write(path)
+            except OSError as error:
+                problems.append(f"could not save to {path} either: {error}")
+                continue
+            problems.append(
+                f"your changes were saved to {path} instead; rename it to end "
+                "in .xlsx to open it")
+            return "\n".join(problems), path
+        problems.append("your changes are NOT saved")
+        return "\n".join(problems), None
 
     def check_conflicts(self):
         """Raise WorkbookConflictError if saving could lose someone's edits."""
@@ -401,13 +499,12 @@ class CourseWorkbook:
         if lock.exists():
             raise WorkbookConflictError(
                 f"{self.path} appears to be open in Excel ({lock.name} exists); "
-                "close it before saving, or save with force=True"
+                "close it before saving"
             )
         if _file_stamp(self.path) != self.stamp:
             raise WorkbookConflictError(
                 f"{self.path} changed on disk since it was loaded; saving "
-                "would overwrite those changes. Reload it, or save with "
-                "force=True"
+                "would overwrite those changes"
             )
 
     def close(self):
@@ -569,6 +666,8 @@ def _column_note(info: TableInfo, column: Column) -> str:
     if column.name in info.references:
         parent, parent_column = info.references[column.name]
         lines.append(f"must match {parent}.{parent_column}")
+    if (info.name, column.name) in COLUMN_HELP:
+        lines.append(COLUMN_HELP[info.name, column.name])
     return "\n".join(lines)
 
 
@@ -679,6 +778,8 @@ def _write_sheet(
     ws.add_table(table)
     if created:
         ws.freeze_panes = "A2"
+        if name in SETUP_TABLES:
+            ws.sheet_properties.tabColor = SETUP_TAB_COLOR
 
     if generated:
         ws.sheet_properties.tabColor = "808080"

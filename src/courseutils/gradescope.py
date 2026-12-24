@@ -5,7 +5,8 @@ import warnings
 from datetime import datetime
 from pathlib import Path
 
-from .db import *
+from .db import get_tablenames, update_table
+from .errors import CourseDataError, GradescopeError
 
 QUESTION_NAME_PTRN = re.compile(
     r"(?P<q>\d+(?:\.\d+)?)(?::(?P<name>.+))?\s*"
@@ -80,8 +81,9 @@ class GradescopeManager:
         grading_path: Path,
         db_conn: sql.Connection,
     ):
-        assert grading_path.is_dir(), \
-            "directory not found: {}".format(str(grading_path))
+        if not grading_path.is_dir():
+            raise GradescopeError(
+                f"Gradescope export directory not found: {grading_path}")
 
         self.grading_path = grading_path
         self.db_conn = db_conn
@@ -125,7 +127,8 @@ class GradescopeManager:
         :returns:   extracted questions, submissions, and skipped rows
         :rtype:     dict[str,list[dict]]
         """
-        assert path.exists(), "file not found: {}".format(str(path))
+        if not path.is_file():
+            raise GradescopeError(f"scores file not found: {path}")
 
         question_cols = set()
 
@@ -145,8 +148,9 @@ class GradescopeManager:
         last_updated = datetime.now().isoformat()
 
         with open(path, 'r', newline='', encoding='utf-8-sig') as f:
-            assert (fieldnames := csv.DictReader(f).fieldnames) is not None, \
-                "could not find fieldnames: {}".format(str(path))
+            fieldnames = csv.DictReader(f).fieldnames
+            if fieldnames is None:
+                raise GradescopeError(f"no header row in {path}")
 
             for fieldname in fieldnames:
                 if not (m := QUESTION_NAME_PTRN.search(fieldname)):
@@ -198,9 +202,11 @@ class GradescopeManager:
                     items, and skipped rows
         :rtype:     dict[str,list[dict]]
         """
-        assert path.exists(), "file not found: {}".format(str(path))
-        assert (m := EVAL_FILENAME_PTRN.search(path.name)), \
-            "invalid naming convention: {}".format(str(path))
+        if not path.is_file():
+            raise GradescopeError(f"evaluation file not found: {path}")
+        if not (m := EVAL_FILENAME_PTRN.search(path.name)):
+            raise GradescopeError(
+                f"evaluation file must be named like 'N_Title.csv': {path}")
 
         question_id = f"{assignment_id}_q{m.group('q')}"
 
@@ -214,8 +220,9 @@ class GradescopeManager:
         skipped = []
         with open(path, 'r', newline='', encoding='utf-8-sig') as f:
             fieldnames = []
-            assert (_fieldnames := csv.DictReader(f).fieldnames) is not None, \
-                "could not find fieldnames: {}".format(str(path))
+            _fieldnames = csv.DictReader(f).fieldnames
+            if _fieldnames is None:
+                raise GradescopeError(f"no header row in {path}")
 
             for field in _fieldnames:
                 colname = _map_colname(field)
@@ -298,7 +305,9 @@ class GradescopeManager:
                     items, and skipped rows
         :rtype:     dict[str,list[dict]]
         """
-        assert directory.is_dir(), "not a directory: {}".format(str(directory))
+        if not directory.is_dir():
+            raise GradescopeError(
+                f"evaluations directory not found: {directory}")
 
         evaluations = list(directory.glob("*.csv"))
 
@@ -327,10 +336,9 @@ class GradescopeManager:
         if not self.db_conn.execute(
             "SELECT 1 FROM assignments WHERE id = ?", (assignment_id,)
         ).fetchone():
-            raise ValueError(
+            raise CourseDataError(
                 f"assignment {assignment_id!r} is not in the assignments table; "
-                "create it (e.g. with examples/initialize_course.py or "
-                "cm.canvas.create_assignment) before importing its exports"
+                "add it to the workbook before importing its exports"
             )
 
         known = {question['id'] for question in data['questions']} | {
@@ -348,7 +356,7 @@ class GradescopeManager:
                 missing[path.name] = question_id
         if missing:
             scores_path = self.grading_path / f"scores-{assignment_id}.csv"
-            raise ValueError(
+            raise GradescopeError(
                 f"evaluation files in {directory} refer to questions that are "
                 f"not question columns of {scores_path}:\n" + "\n".join(
                     f"  {name} -> {question_id}"

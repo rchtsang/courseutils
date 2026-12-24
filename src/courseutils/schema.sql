@@ -41,13 +41,23 @@ CREATE TABLE IF NOT EXISTS students (
 -- define and link assignments to canvas/gradescope
 CREATE TABLE IF NOT EXISTS assignments (
   id TEXT PRIMARY KEY,
-  canvas_id INTEGER NOT NULL UNIQUE,
+  -- NULL until the assignment is synced to canvas
+  canvas_id INTEGER UNIQUE,
   gradescope_id INTEGER UNIQUE,
-  title TEXT NOT NULL UNIQUE,
+  title TEXT UNIQUE,
   type TEXT NOT NULL CHECK (type IN (
     'homework', 'quiz', 'exam', 'project', 'final', 'midterm', 'lab', 'participation', 'other'
   )),
-  max_points REAL
+  max_points REAL,
+  -- ISO 8601, in the course's time zone unless a UTC offset is given
+  due_at TEXT
+    CONSTRAINT "due_at must look like 2026-09-23 23:59"
+    CHECK (due_at IS NULL OR (due_at GLOB '[0-9][0-9][0-9][0-9]-*'
+           AND datetime(due_at) IS NOT NULL)),
+  lock_at TEXT
+    CONSTRAINT "lock_at must look like 2026-09-23 23:59"
+    CHECK (lock_at IS NULL OR (lock_at GLOB '[0-9][0-9][0-9][0-9]-*'
+           AND datetime(lock_at) IS NOT NULL))
 );
 
 -- define and link assignment groups to canvas
@@ -55,7 +65,9 @@ CREATE TABLE IF NOT EXISTS assignment_groups (
   type TEXT PRIMARY KEY CHECK (type IN (
     'homework', 'quiz', 'exam', 'project', 'final', 'midterm', 'lab', 'participation', 'other'
   )),
-  canvas_id INTEGER NOT NULL UNIQUE,
+  -- NULL until the group is synced to canvas
+  canvas_id INTEGER UNIQUE,
+  -- percent of the final grade
   weight REAL
 );
 

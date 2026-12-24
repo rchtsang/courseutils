@@ -1,12 +1,14 @@
 import sqlite3 as sql
-from datetime import timedelta
-from typing import Callable, Iterable, Mapping, Sequence
+from contextlib import contextmanager
+from typing import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
+
+from .errors import CourseDataError
 
 DB_SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 
 # Current schema version. ``schema.sql`` always describes this version.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # REAL values (scores, points, weights) are kept to this many decimals.
 # Arithmetic leaves float noise (e.g. 101.49999999999999), and xlsx
@@ -94,12 +96,68 @@ def _migrate_v4(db_conn: sql.Connection):
     db_conn.execute("DROP INDEX IF EXISTS unique_submission_id")
 
 
+def _migrate_v5(db_conn: sql.Connection):
+    """Allow assignments and groups that are not on Canvas yet; add dates."""
+    if 'due_at' in _columns(db_conn, 'assignments'):
+        return
+    # NOT NULL cannot be dropped in place; see _migrate_v3
+    db_conn.execute("""
+        CREATE TABLE assignments_v5 (
+            id TEXT PRIMARY KEY,
+            -- NULL until the assignment is synced to canvas
+            canvas_id INTEGER UNIQUE,
+            gradescope_id INTEGER UNIQUE,
+            title TEXT UNIQUE,
+            type TEXT NOT NULL CHECK (type IN (
+              'homework', 'quiz', 'exam', 'project', 'final', 'midterm', 'lab', 'participation', 'other'
+            )),
+            max_points REAL,
+            -- ISO 8601, in the course's time zone unless a UTC offset is given
+            due_at TEXT
+              CONSTRAINT "due_at must look like 2026-09-23 23:59"
+              CHECK (due_at IS NULL OR (due_at GLOB '[0-9][0-9][0-9][0-9]-*'
+           AND datetime(due_at) IS NOT NULL)),
+            lock_at TEXT
+              CONSTRAINT "lock_at must look like 2026-09-23 23:59"
+              CHECK (lock_at IS NULL OR (lock_at GLOB '[0-9][0-9][0-9][0-9]-*'
+           AND datetime(lock_at) IS NOT NULL))
+        )
+    """)
+    db_conn.execute("""
+        INSERT INTO assignments_v5
+          (id, canvas_id, gradescope_id, title, type, max_points)
+        SELECT id, canvas_id, gradescope_id, title, type, max_points
+        FROM assignments
+    """)
+    db_conn.execute("DROP TABLE assignments")
+    db_conn.execute("ALTER TABLE assignments_v5 RENAME TO assignments")
+    db_conn.execute("""
+        CREATE TABLE assignment_groups_v5 (
+            type TEXT PRIMARY KEY CHECK (type IN (
+              'homework', 'quiz', 'exam', 'project', 'final', 'midterm', 'lab', 'participation', 'other'
+            )),
+            -- NULL until the group is synced to canvas
+            canvas_id INTEGER UNIQUE,
+            -- percent of the final grade
+            weight REAL
+        )
+    """)
+    db_conn.execute("""
+        INSERT INTO assignment_groups_v5 (type, canvas_id, weight)
+        SELECT type, canvas_id, weight FROM assignment_groups
+    """)
+    db_conn.execute("DROP TABLE assignment_groups")
+    db_conn.execute(
+        "ALTER TABLE assignment_groups_v5 RENAME TO assignment_groups")
+
+
 # Idempotent functions upgrading an existing database *to* each version.
 # Databases created before migrations existed are at version 1.
 MIGRATIONS: dict[int, Callable[[sql.Connection], None]] = {
     2: _migrate_v2,
     3: _migrate_v3,
     4: _migrate_v4,
+    5: _migrate_v5,
 }
 
 
@@ -178,10 +236,23 @@ def open_sqlite_copy(path: Path|str) -> sql.Connection:
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grades'"
     ).fetchone()
     if not existing:
-        raise ValueError(f"not a courseutils database: {path}")
+        raise CourseDataError(f"not a courseutils database: {path}")
     _migrate(db_conn)
     db_conn.executescript(_schema_script())
     return db_conn
+
+
+@contextmanager
+def savepoint(db_conn: sql.Connection, name: str) -> Iterator[None]:
+    """Undo every database change made in the block if it raises."""
+    db_conn.execute(f"SAVEPOINT {name}")
+    try:
+        yield
+    except BaseException:
+        db_conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+        raise
+    finally:
+        db_conn.execute(f"RELEASE SAVEPOINT {name}")
 
 
 def get_tablenames(db_conn: sql.Connection) -> dict[str,list[str]]:
@@ -229,35 +300,36 @@ def update_table(
     :param      data:       iterable of row dictionaries
     :param      keys:       columns that define match scope for updates
     """
-    assert isinstance(db_conn, sql.Connection), \
-        "not sqlite3.Connection"
-    assert len(data := list(data)) > 0, \
-        "data empty"
-    assert db_conn.row_factory == sql.Row, \
-        "sqlite3.Connection row_factory must be sqlite3.Row"
-    assert keys, \
-        "keys empty"
+    if not isinstance(db_conn, sql.Connection):
+        raise TypeError(f"not a sqlite3.Connection: {db_conn!r}")
+    if db_conn.row_factory is not sql.Row:
+        raise TypeError("db_conn.row_factory must be sqlite3.Row")
+    if not (data := list(data)):
+        raise ValueError(f"no rows to store in {tbl_name}")
+    if not keys:
+        raise ValueError("no key columns given")
 
     tables = get_tablenames(db_conn)
 
-    assert tbl_name in tables, \
-        "table not in db: {}".format(tbl_name)
+    if tbl_name not in tables:
+        raise ValueError(f"no such table: {tbl_name}")
 
     columns = set(tables[tbl_name])
 
     for row in data:
-        assert set(row) == columns, (
-            "row from new data has invalid columns.\n"
-            "found:\n{}\nexpected\n{}".format(
-                str(list(sorted(set(row)))), str(list(sorted(columns))))
-        )
+        if set(row) != columns:
+            raise ValueError(
+                f"row for {tbl_name} has the wrong columns\n"
+                f"found: {sorted(row)}\nexpected: {sorted(columns)}"
+            )
 
     m = [ k for k in keys if k not in columns ]
-    assert len(m) == 0, \
-        "invalid keys: {}".format(', '.join(m))
+    if m:
+        raise ValueError(f"key columns not in {tbl_name}: {', '.join(m)}")
 
-    assert (update_cols := [ col for col in columns if col not in keys ]), \
-        "no columns to update"
+    update_cols = [ col for col in columns if col not in keys ]
+    if not update_cols:
+        raise ValueError(f"no columns to update in {tbl_name}")
 
     columns_list = ', '.join(columns)
     placeholders = ', '.join('?' for _ in columns)

@@ -11,7 +11,12 @@ dependencies = [
     "canvasapi>=3.6.0",
     "defusedxml>=0.7.1",
     "openpyxl>=3.1.5",
+    "rich>=15.0.0",
+    "typer>=0.29.5",
 ]
+
+[project.scripts]
+courseutils = "courseutils.cli:main"
 
 [dependency-groups]
 dev = [

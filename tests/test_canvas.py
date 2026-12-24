@@ -1,10 +1,15 @@
 import tempfile
 import unittest
-from pathlib import Path
+from datetime import datetime
 from unittest.mock import patch
 
-from courseutils.canvas import CanvasManager
+from canvasapi.assignment import Assignment
+from canvasapi.course import Course
+from canvasapi.exceptions import ResourceDoesNotExist
+
+from courseutils.canvas import COMMENT_FOOTER, EXCUSED, CanvasManager
 from courseutils.db import create_db
+from courseutils.errors import CanvasError, CourseDataError, CourseUtilsError
 
 
 class FakeAssignment:
@@ -36,6 +41,9 @@ class FakeAssignmentCreator:
     def __init__(self):
         self.data = None
 
+    def get_assignments(self, **kwargs):
+        return []
+
     def create_assignment(self, assignment):
         self.data = assignment
         return FakeCreatedAssignment()
@@ -51,6 +59,11 @@ class FakeExistingAssignmentGroup:
         self.id = id
         self.name = name
         self.group_weight = group_weight
+        self.edits = []
+
+    def edit(self, **kwargs):
+        self.edits.append(kwargs)
+        return self
 
 
 class FakeAssignmentGroupCreator:
@@ -190,33 +203,298 @@ class AssignmentGroupTests(unittest.TestCase):
 
         self.assertIs(group, existing_group)
         self.assertIsNone(self.canvas.course.data)
-        self.assertIsNone(self.db_conn.execute(
-            "SELECT 1 FROM assignment_groups"
-        ).fetchone())
+        # recorded, although an earlier run may have created it
+        self.assertEqual(tuple(self.db_conn.execute(
+            "SELECT type, canvas_id, weight FROM assignment_groups"
+        ).fetchone()), ('homework', 654, 25))
 
-    def test_create_assignment_group_rejects_canvas_weight_mismatch(self):
+        # a renamed group is still found by its recorded id
+        existing_group.name = 'Problem Sets'
+        self.assertIs(
+            self.canvas.create_assignment_group('homework', 25), existing_group)
+
+    def test_create_assignment_group_deleted_on_canvas(self):
+        self.db_conn.execute(
+            "INSERT INTO assignment_groups VALUES ('homework', 654, 25)")
+
+        with self.assertRaisesRegex(CanvasError, 'no longer exists'):
+            self.canvas.create_assignment_group('homework', 25)
+        self.assertIsNone(self.canvas.course.data)
+
+    def test_create_assignment_group_checks_type_before_canvas(self):
+        with self.assertRaises(CourseDataError):
+            self.canvas.create_assignment_group('homwork', 25)
+        self.assertIsNone(self.canvas.course.data)
+
+    def test_create_assignment_group_updates_canvas_weight(self):
         existing_group = FakeExistingAssignmentGroup(654, 'Homework', 30)
         self.canvas.course = FakeAssignmentGroupCreator([existing_group])
 
-        with self.assertRaisesRegex(ValueError, 'has weight 30'):
-            self.canvas.create_assignment_group('homework', 25)
+        self.canvas.create_assignment_group('homework', 25)
 
         self.assertIsNone(self.canvas.course.data)
-        self.assertIsNone(self.db_conn.execute(
-            "SELECT 1 FROM assignment_groups"
-        ).fetchone())
+        self.assertEqual(existing_group.edits, [{'group_weight': 25}])
 
-    def test_canvas_manager_enables_assignment_group_weights(self):
+    def test_connecting_does_not_change_the_course(self):
         course = FakeCourseSettings(enabled=False)
-        canvasapi = FakeCanvasApi(course)
 
-        with patch('courseutils.canvas.canvasapi.Canvas', return_value=canvasapi):
-            CanvasManager(1, self.db_conn)
+        with patch('courseutils.canvas.canvasapi.Canvas',
+                   return_value=FakeCanvasApi(course)) as api, \
+                patch.dict('os.environ', {'CANVAS_TOKEN': 'token'}):
+            canvas = CanvasManager(1, self.db_conn)
+        api.assert_called_once_with(CanvasManager.CANVAS_BASE, 'token')
+        self.assertIsNone(course.data)
 
+        self.assertTrue(canvas.enable_assignment_group_weights())
         self.assertEqual(course.data, {
             'course': {'apply_assignment_group_weights': True},
         })
 
+    def test_enable_assignment_group_weights_already_enabled(self):
+        self.canvas.course = FakeCourseSettings(enabled=True)
+
+        self.assertFalse(self.canvas.enable_assignment_group_weights())
+        self.assertIsNone(self.canvas.course.data)
+
+    def test_missing_token(self):
+        with patch.dict('os.environ', clear=True), \
+                self.assertRaisesRegex(CanvasError, 'CANVAS_TOKEN'):
+            CanvasManager(1, self.db_conn)
+
+
+class FakeResponse:
+    def __init__(self, data):
+        self.data = data
+        self.links = {}
+        self.headers = {}
+
+    def json(self):
+        return self.data
+
+
+class FakeAssignmentServer:
+    """A canvasapi requester for a course's assignments and their groups."""
+
+    base_url = new_quizzes_url = 'https://canvas.example'
+
+    def __init__(self):
+        self.objects = {'assignments': {}, 'assignment_groups': {}}
+        self.writes = []
+        self.fail_on = None
+
+    def request(self, method, endpoint=None, headers=None, use_auth=True,
+                _url=None, _kwargs=None, json=False, **kwargs):
+        fields = {
+            key.removeprefix('assignment[').removesuffix(']'): value
+            for key, value in (_kwargs or [])
+        }
+        course, course_id, kind, *id = endpoint.split('/')
+        assert (course, course_id) == ('courses', '1'), endpoint
+        objects = self.objects[kind]
+        if method == 'GET' and not id:
+            return FakeResponse([dict(item) for item in objects.values()])
+        if method == 'GET':
+            if int(id[0]) not in objects:
+                raise ResourceDoesNotExist('Not Found')
+            return FakeResponse(dict(objects[int(id[0])]))
+        if self.fail_on and fields.get('name') == self.fail_on:
+            raise RuntimeError('Canvas unavailable')
+        self.writes.append((method, kind, fields))
+        if method == 'POST':
+            id = [100 + len(objects)]
+            objects[id[0]] = {'id': id[0], 'course_id': 1}
+        objects[int(id[0])].update(fields)
+        return FakeResponse(dict(objects[int(id[0])]))
+
+
+class SyncAssignmentTests(unittest.TestCase):
+    def setUp(self):
+        self.db_conn = create_db()
+        self.db_conn.executescript("""
+            INSERT INTO assignment_groups (type, weight) VALUES ('homework', 20);
+            INSERT INTO assignments (id, type, title, max_points, due_at, lock_at)
+            VALUES
+              ('hw1', 'homework', 'Homework 1', 100, '2026-09-23 23:59:59',
+               '2026-10-01'),
+              ('quiz1', 'quiz', NULL, 10, NULL, NULL);
+        """)
+        self.server = FakeAssignmentServer()
+        self.canvas = CanvasManager.__new__(CanvasManager)
+        self.canvas.db_conn = self.db_conn
+        self.canvas.course = Course(
+            self.server, {'id': 1, 'time_zone': 'America/New_York'})
+
+    def tearDown(self):
+        self.db_conn.close()
+
+    def ids(self, table='assignments', key='id'):
+        return {row[0]: row[1] for row in self.db_conn.execute(
+            f"SELECT {key}, canvas_id FROM {table}")}
+
+    def test_sync_creates_then_only_sends_differences(self):
+        changes = self.canvas.sync_assignments()
+
+        self.assertEqual([(c.action, c.kind, c.id) for c in changes], [
+            ('create', 'assignment group', 'homework'),
+            ('create', 'assignment group', 'quiz'),  # it had no row
+            ('create', 'assignment', 'hw1'),
+            ('create', 'assignment', 'quiz1'),
+        ])
+        self.assertEqual(self.server.writes, [
+            ('POST', 'assignment_groups', {'name': 'Homework', 'group_weight': 20.0}),
+            ('POST', 'assignment_groups', {'name': 'Quiz'}),
+            ('POST', 'assignments', {
+                'name': 'hw1',
+                'points_possible': 100.0,
+                # course time, sent as UTC
+                'due_at': '2026-09-24T03:59:59Z',
+                # no time: the end of the day
+                'lock_at': '2026-10-02T03:59:59Z',
+                'assignment_group_id': 100,
+            }),
+            ('POST', 'assignments', {
+                'name': 'quiz1', 'points_possible': 10.0,
+                'assignment_group_id': 101}),
+        ])
+        self.assertEqual(self.ids(), {'hw1': 100, 'quiz1': 101})
+
+        self.server.writes.clear()
+        self.assertEqual(self.canvas.sync_assignments(), [])
+
+        self.db_conn.execute(
+            "UPDATE assignments SET max_points = 90 WHERE id = 'hw1'")
+        # set on canvas by hand: a blank cell does not clear it
+        self.server.objects['assignments'][101]['due_at'] = '2026-10-01T00:00:00Z'
+        changes = self.canvas.sync_assignments()
+        self.assertEqual([(c.action, c.id, c.fields) for c in changes], [
+            ('update', 'hw1', {'points_possible': (100.0, 90.0)})])
+        self.assertEqual(self.server.writes, [
+            ('PUT', 'assignments', {'points_possible': 90.0})])
+
+    def test_dry_run_changes_nothing(self):
+        # a row entered without a weight must survive too
+        self.db_conn.execute("INSERT INTO assignment_groups (type) VALUES ('lab')")
+
+        changes = self.canvas.sync_assignments(dry_run=True)
+
+        self.assertEqual(len(changes), 5)
+        self.assertEqual(self.server.writes, [])
+        self.assertEqual(self.ids(), {'hw1': None, 'quiz1': None})
+        self.assertEqual(
+            self.ids('assignment_groups', 'type'), {'homework': None, 'lab': None})
+
+    def test_rerun_links_what_a_failed_run_created(self):
+        self.server.fail_on = 'quiz1'
+        with self.assertRaisesRegex(RuntimeError, 'unavailable'):
+            self.canvas.sync_assignments()
+        # the workbook was not saved
+        self.db_conn.execute("UPDATE assignments SET canvas_id = NULL")
+        self.db_conn.execute("UPDATE assignment_groups SET canvas_id = NULL")
+        self.server.fail_on = None
+        self.server.writes.clear()
+
+        changes = self.canvas.sync_assignments()
+
+        self.assertEqual([(c.action, c.id) for c in changes], [
+            ('link', 'homework'), ('link', 'quiz'), ('link', 'hw1'),
+            ('create', 'quiz1')])
+        self.assertEqual(len(self.server.writes), 1)
+
+    def test_only_a_title_equal_to_the_id_is_linked(self):
+        self.server.objects['assignments'].update({
+            5: {'id': 5, 'course_id': 1, 'name': 'Homework 1'},
+            6: {'id': 6, 'course_id': 1, 'name': 'HW1'},
+        })
+        self.assertEqual(self.canvas.sync_assignment('hw1').action, 'create')
+
+        # once linked, the title no longer matters and is not changed
+        id = self.ids()['hw1']
+        self.server.objects['assignments'][id]['name'] = 'Pointers'
+        self.assertIsNone(self.canvas.sync_assignment('hw1'))
+
+    def test_ambiguous_title(self):
+        for id in (5, 6):
+            self.server.objects['assignments'][id] = {'id': id, 'name': 'hw1'}
+
+        with self.assertRaisesRegex(CanvasError, r'2 assignments named .*: 5, 6'):
+            self.canvas.sync_assignment('hw1')
+
+    def test_create_assignment(self):
+        self.canvas.create_assignment(
+            'hw2', 'Homework 2', 'homework', 50, due_at=datetime(2026, 10, 7, 12))
+        self.assertEqual(self.server.writes, [('POST', 'assignments', {
+            'name': 'hw2', 'points_possible': 50.0,
+            'due_at': '2026-10-07T16:00:00Z'})])
+
+        self.server.fail_on = 'hw3'
+        with self.assertRaisesRegex(RuntimeError, 'unavailable'):
+            self.canvas.create_assignment('hw3', None, 'homework', 50)
+        with self.assertRaises(CourseDataError):  # already exists
+            self.canvas.create_assignment('hw1', None, 'homework', 50)
+        with self.assertRaises(CourseDataError):  # invalid type
+            self.canvas.create_assignment('hw4', None, 'homwork', 50)
+        self.assertEqual(set(self.ids()), {'hw1', 'quiz1', 'hw2'})
+        self.assertEqual(len(self.server.writes), 1)
+
+    def test_deleted_on_canvas(self):
+        self.canvas.sync_assignment('hw1')
+        self.server.objects['assignments'].clear()
+
+        with self.assertRaisesRegex(CanvasError, 'no longer exists'):
+            self.canvas.sync_assignment('hw1')
+
+        # deleting it catches up with canvas
+        self.canvas.delete_assignment('hw1')
+        self.canvas.delete_assignment('quiz1')  # never synced
+        self.assertEqual(self.ids(), {})
+
+    def test_upload_before_sync(self):
+        with self.assertRaisesRegex(CourseDataError, 'not on Canvas yet'):
+            self.canvas.upload_grades('hw1')
+
+
+class SyncSectionsTests(unittest.TestCase):
+    def setUp(self):
+        self.db_conn = create_db()
+        self.db_conn.executescript("""
+            INSERT INTO sections (name, time, location) VALUES
+              ('2026F CPE 487-A', '', ''), ('2026F CPE 487-B', '', '');
+            INSERT INTO lab_sections (name, time, location) VALUES
+              ('2026F CPE 487-LA', '', '');
+            INSERT INTO students VALUES
+              ('s1', 1, 'S', 'S', 's1@example.edu', 1, 1, 'enrolled');
+        """)
+        self.canvas = CanvasManager.__new__(CanvasManager)
+        self.canvas.db_conn = self.db_conn
+
+    def tearDown(self):
+        self.db_conn.close()
+
+    def rows(self):
+        return [row[0] for row in self.db_conn.execute(
+            "SELECT id FROM sections UNION ALL SELECT id FROM lab_sections")]
+
+    def test_blank_ids_are_looked_up_by_name(self):
+        self.canvas.course = FakeRosterCourse([], [
+            FakeSection(41001, '2026F CPE 487-A', []),
+            FakeSection(41002, '2026F CPE 487-B', []),
+            FakeSection(41003, '2026F CPE 487-LA', []),
+        ])
+
+        self.assertEqual(len(self.canvas.sync_sections()), 3)
+        self.assertEqual(self.rows(), [41001, 41002, 41003])
+        self.assertEqual(tuple(self.db_conn.execute(
+            "SELECT section_id, lab_section_id FROM students").fetchone()),
+            (41001, 41003))
+        self.assertEqual(self.canvas.sync_sections(), [])
+
+    def test_unknown_name_changes_nothing(self):
+        self.canvas.course = FakeRosterCourse(
+            [], [FakeSection(41001, '2026F CPE 487-A', [])])
+
+        with self.assertRaisesRegex(CourseDataError, "487-B.*Canvas has"):
+            self.canvas.sync_sections()
+        self.assertEqual(self.rows(), [1, 2, 1])
 
 
 class FakeProgress:
@@ -229,15 +507,57 @@ class FakeProgress:
         return FakeProgress(self.states, self.message)
 
 
-class FakeUploadAssignment:
-    def __init__(self, progress, published=True):
+class FakeSubmissionServer:
+    """A canvasapi requester for one assignment's submissions."""
+
+    base_url = new_quizzes_url = 'https://canvas.example'
+
+    PATH = 'courses/1/assignments/55/submissions'
+
+    def __init__(self, submissions=()):
+        self.submissions = list(submissions)
+        self.deleted = []
+
+    def request(self, method, endpoint=None, headers=None, use_auth=True,
+                _url=None, _kwargs=None, json=False, **kwargs):
+        if method == 'GET' and endpoint == self.PATH:
+            assert ('include[]', 'submission_comments') in _kwargs, _kwargs
+            return FakeResponse(self.submissions)
+        if method == 'DELETE':
+            self.deleted.append(endpoint)
+            raise ResourceDoesNotExist('someone else deleted it first')
+        raise AssertionError((method, endpoint))
+
+
+class FakeUploadAssignment(Assignment):
+    def __init__(self, progress, published=True, submissions=()):
+        self.server = FakeSubmissionServer(submissions)
+        super().__init__(self.server, {
+            'id': 55, 'course_id': 1, 'published': published,
+        })
         self.progress = progress
-        self.published = published
         self.grade_data = None
 
     def submissions_bulk_update(self, grade_data):
         self.grade_data = grade_data
         return self.progress
+
+
+def submission(user_id, score=None, comments=(), **fields):
+    """Canvas submission JSON; comments are (id, author_id, text)."""
+    return {
+        'user_id': user_id,
+        'score': score,
+        'submission_comments': [
+            {'id': id, 'author_id': author_id, 'comment': text}
+            for id, author_id, text in comments
+        ],
+        **fields,
+    }
+
+
+def generated(text):
+    return f"{text}\n\n{COMMENT_FOOTER}"
 
 
 class UploadGradesTests(unittest.TestCase):
@@ -279,20 +599,107 @@ class UploadGradesTests(unittest.TestCase):
         self.db_conn.close()
         self.tempdir.cleanup()
 
-    def upload(self, progress, **kwargs):
-        assignment = FakeUploadAssignment(progress)
+    def upload(self, progress, submissions=(), **kwargs):
+        assignment = FakeUploadAssignment(progress, submissions=submissions)
         self.canvas.course = FakeCourse(assignment)
-        with patch('courseutils.canvas.time.sleep'):
-            self.canvas.upload_grades('quiz1', **kwargs)
+        with patch('courseutils.canvas.sleep'):
+            self.changes = self.canvas.upload_grades('quiz1', **kwargs)
+        self.deleted = assignment.server.deleted
         return assignment.grade_data
 
     def test_upload_excuses_dropped_and_skips_ungraded(self):
         grade_data = self.upload(FakeProgress(['queued', 'completed']))
 
         self.assertEqual(grade_data, {
-            1: {'posted_grade': 8.0, 'text_comment': 'Clobbered by midterm'},
-            2: {'excuse': True, 'text_comment': 'Dropped (medical)'},
+            1: {'posted_grade': 8.0,
+                'text_comment': generated('Clobbered by midterm')},
+            2: {'excuse': True, 'text_comment': generated('Dropped (medical)')},
         })
+
+    def test_upload_sends_only_differences(self):
+        grade_data = self.upload(FakeProgress(['completed']), [
+            submission(1, 8.0, [(1, 900, generated('Clobbered by midterm'))]),
+            submission(2, 5.0, [(2, 900, generated('Dropped (medical)'))]),
+        ])
+
+        self.assertEqual(grade_data, {2: {'excuse': True}})
+        self.assertEqual(self.deleted, [])
+        self.assertEqual(
+            [(c.sid, c.old, c.new) for c in self.changes], [('s2', 5.0, EXCUSED)])
+
+    def test_upload_does_nothing_when_canvas_is_current(self):
+        grade_data = self.upload(None, [
+            # the entered score is compared, not the one after Canvas's own
+            # late policy. A comment from before the footer existed counts.
+            submission(1, 6.0, [(1, 900, 'Clobbered by midterm\r\n')],
+                       entered_score=8.0, points_deducted=2.0),
+            submission(2, None, [(2, 900, generated('Dropped (medical)'))],
+                       excused=True),
+        ])
+
+        self.assertIsNone(grade_data)
+        self.assertEqual(self.changes, [])
+
+    def test_upload_replaces_only_generated_comments(self):
+        submissions = [
+            submission(1, 8.0, [
+                (1, 900, generated('Late penalty')),
+                (2, 900, 'Come see me'),
+                # quoted by the student
+                (3, 1, generated('Late penalty')),
+            ]),
+            submission(2, 5.0, [(4, 900, generated('Old'))], excused=True),
+        ]
+        grade_data = self.upload(FakeProgress(['completed']), submissions)
+
+        self.assertEqual(self.deleted, [
+            'courses/1/assignments/55/submissions/1/comments/1',
+            'courses/1/assignments/55/submissions/2/comments/4',
+        ])
+        self.assertEqual(grade_data[1], {
+            'posted_grade': 8.0,
+            'text_comment': generated('Clobbered by midterm'),
+        })
+
+        self.assertIsNone(
+            self.upload(None, submissions, include_comments=False))
+        self.assertEqual(self.deleted, [])
+
+    def test_upload_deletes_comment_that_no_longer_applies(self):
+        self.db_conn.execute("UPDATE grades SET comments = NULL")
+
+        grade_data = self.upload(None, [
+            submission(1, 8.0, [(1, 900, generated('Late penalty'))]),
+            submission(2, excused=True),
+        ])
+
+        self.assertIsNone(grade_data)
+        self.assertEqual(len(self.deleted), 1)
+
+    def test_diff_grades_only_reads(self):
+        assignment = FakeUploadAssignment(None, submissions=[
+            submission(1, 7.0, [(1, 900, generated('Late penalty'))]),
+        ])
+        self.canvas.course = FakeCourse(assignment)
+
+        changes = self.canvas.diff_grades('quiz1')
+
+        self.assertEqual([(c.sid, c.old, c.new) for c in changes], [
+            ('s1', 7.0, 8.0), ('s2', None, EXCUSED)])
+        self.assertEqual(changes[0].stale_comment_ids, (1,))
+        self.assertEqual(assignment.server.deleted, [])
+        self.assertIsNone(assignment.grade_data)
+
+    def test_upload_reports_progress(self):
+        states = []
+        self.upload(
+            FakeProgress(['queued', 'running', 'completed']),
+            on_progress=lambda progress: states.append(progress.workflow_state))
+        self.assertEqual(states, ['queued', 'running', 'completed'])
+
+    def test_unknown_assignment(self):
+        with self.assertRaisesRegex(CourseUtilsError, 'no such assignment: hw9'):
+            self.canvas.upload_grades('hw9')
 
     def test_upload_skips_students_not_enrolled(self):
         self.db_conn.executemany("""
@@ -533,3 +940,12 @@ class PullStudentsTests(unittest.TestCase):
             self.canvas.pull_students()
 
         self.assertIsNone(self.db_conn.execute("SELECT 1 FROM students").fetchone())
+
+    def test_pull_students_without_sections(self):
+        self.db_conn.execute("DELETE FROM sections")
+        self.db_conn.execute("DELETE FROM lab_sections")
+        self.canvas.course = FakeRosterCourse(
+            [FakeUser(1, 's1', 's1@example.edu', [enrollment(10)])], [])
+
+        with self.assertRaisesRegex(CourseDataError, 'no sections'):
+            self.canvas.pull_students()

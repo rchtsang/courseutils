@@ -5,6 +5,7 @@ from datetime import timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Iterable, Mapping, NamedTuple
 
+from .errors import PolicyError
 from .models import (
     Assignment,
     Operation,
@@ -113,7 +114,7 @@ class Adjustment:
     def __post_init__(self):
         """Require exactly one adjustment representation."""
         if (self.points is None) == (self.percent is None):
-            raise ValueError("specify exactly one of points or percent")
+            raise PolicyError("specify exactly one of points or percent")
 
     def __add__(self, grade: float | int) -> float:
         """Apply this adjustment when it appears left of a numeric grade.
@@ -432,7 +433,7 @@ class AdjustmentPolicy(Policy):
             return grade
         adjustment_data = parameters['adjustment']
         if not isinstance(adjustment_data, Mapping):
-            raise ValueError("score adjustment must be an object")
+            raise PolicyError("score adjustment must be an object")
         adjustment = Adjustment.from_dict(adjustment_data)
         reason = str(parameters.get('reason', ''))
         score = grade.score + adjustment
@@ -488,7 +489,7 @@ class DropPolicy(Policy):
             student_ids=student_ids,
         )
         if bool(self.student_ids) != bool(self.assignment_ids):
-            raise ValueError(
+            raise PolicyError(
                 "drop policies require both student_ids and assignment_ids "
                 "(or neither, to only handle manual drops)"
             )
@@ -546,10 +547,10 @@ class ClobberPolicy(Policy):
         for exam_id, quiz_ids in clobbers.items():
             for quiz_id in quiz_ids:
                 if quiz_id == exam_id:
-                    raise ValueError(f"{exam_id} cannot clobber itself")
+                    raise PolicyError(f"{exam_id} cannot clobber itself")
                 exams_by_quiz[quiz_id].append(exam_id)
         if not exams_by_quiz:
-            raise ValueError("clobbers must map at least one exam to a quiz")
+            raise PolicyError("clobbers must map at least one exam to a quiz")
         super().__init__(
             course,
             id,
@@ -587,7 +588,7 @@ class ClobberPolicy(Policy):
             }
         points = self._max_points.get(assignment_id)
         if not points:
-            raise ValueError(f"cannot determine max points for {assignment_id}")
+            raise PolicyError(f"cannot determine max points for {assignment_id}")
         return points
 
     def apply(self, context, grade, parameters):
@@ -595,7 +596,7 @@ class ClobberPolicy(Policy):
             return grade
         exam_ids = parameters.get('exams', ())
         if isinstance(exam_ids, str) or not isinstance(exam_ids, Iterable):
-            raise ValueError("clobber exams must be a list of assignment IDs")
+            raise PolicyError("clobber exams must be a list of assignment IDs")
 
         best: tuple[float, str] | None = None
         for exam_id in exam_ids:

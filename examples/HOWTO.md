@@ -1,7 +1,7 @@
 # courseutils HOWTO
 
 A term's workflow, step by step. Each stage lists the command, what it does,
-and what the course workbook (`course.xlsx`) and course directory should
+and what the course workbook (`data.xlsx`) and course directory should
 contain afterwards.
 
 > **Saving.** `CourseManager` reads the workbook into an in-memory SQLite
@@ -20,36 +20,44 @@ export CANVAS_TOKEN=...        # read when cm.canvas is first used
 Canvas is always `https://sit.instructure.com`. The token only has to be set
 before the first `cm.canvas` access.
 
-**State:** no workbook yet.
+Create the course directory's files:
+
+```sh
+courseutils setup course --course-id 12345
+```
 
 ```
 course/
-└── (empty)
+├── courseutils_config.py   # course ID, paths, policies
+├── data.xlsx               # course data, one sheet per table
+└── exports/                # Gradescope exports go here
 ```
 
-## 1. Open the course workbook
+Existing files are never changed, so it is safe to repeat. Nothing is sent
+to Canvas. Then, by hand:
+
+1. In `courseutils_config.py`, check `COURSE_ID` and adapt
+   `configure_policies` (see [step 6](#6-configure-grading-policies)). It is
+   ordinary Python, run each time the course is opened.
+2. In `data.xlsx`, fill in the **green sheets** (see steps 2 and 4). The note
+   on each column header explains it.
+
+## 1. Open the course
 
 ```python
-from pathlib import Path
-from courseutils import CourseManager
+from courseutils.config import find_config, load_config
 
-cm = CourseManager(COURSE_ID, Path("course.xlsx"), root=Path("."))
-cm.save()
+cm = load_config(find_config()).open()
 ```
 
-- A missing workbook starts empty. `cm.save()` creates it, with one sheet
-  per table (see [Working in Excel](#working-in-excel)).
-- Canvas and Gradescope aren't contacted yet. `cm.canvas` and
-  `cm.gradescope` connect on first use.
-- Gradescope exports are read from `root / "exports"` by default. Pass
-  `grading_path=...` to change this.
+- `find_config` looks in the current directory and its parents.
+- `open` loads the workbook and registers the policies. Canvas and Gradescope
+  aren't contacted yet: `cm.canvas` and `cm.gradescope` connect on first use.
+- Without a config file, use `CourseManager(COURSE_ID, Path("data.xlsx"))`
+  and register the policies yourself.
 
-**State:** every table sheet is empty apart from its header row.
-
-```
-course/
-└── course.xlsx
-```
+Steps 2 to 4 can be run together, repeatedly, with
+`examples/initialize_course.py`.
 
 ### Converting a course.db from courseutils < 0.4
 
@@ -68,26 +76,16 @@ uv run python examples/migrate_sqlite.py course.db course.xlsx --check-grades
 
 ## 2. Define sections
 
-No helper exists yet, so type them into the `sections` and `lab_sections`
-sheets in Excel, or insert them in Python. `id` must be the Canvas
-section ID. `name` must match Canvas's section name, e.g.
-`2026F CPE 487-A`. A section suffix containing `L` (e.g. `-LA`) goes in
-`lab_sections`.
+Fill in the `sections` and `lab_sections` sheets. `name` must match Canvas's
+section name exactly, e.g. `2026F CPE 487-A`. A section suffix containing `L`
+(e.g. `-LA`) goes in `lab_sections`. Leave `id` blank, then:
 
 ```python
-cm.db_conn.executemany(
-    "INSERT INTO sections (id, name, time, location) VALUES (?, ?, ?, ?)",
-    [(41001, "2026F CPE 487-A", "MW 10:00", "Burchard 118")],
-)
-cm.db_conn.executemany(
-    "INSERT INTO lab_sections (id, name, time, location) VALUES (?, ?, ?, ?)",
-    [(41002, "2026F CPE 487-LA", "F 13:00", "Burchard 212")],
-)
+cm.canvas.sync_sections()   # looks up the Canvas section IDs by name
 cm.save()
 ```
 
-**State:** `sections` and `lab_sections` are filled in; everything else is
-empty.
+**State:** `sections` and `lab_sections` are filled in.
 
 ## 3. Pull the roster from Canvas
 
@@ -96,8 +94,6 @@ cm.canvas.pull_students()
 cm.save()
 ```
 
-- The first `cm.canvas` access turns on weighted assignment groups for the
-  Canvas course.
 - `pull_students` inserts or updates one `students` row per Canvas
   student or observer in a known section:
   - `status` is `enrolled`, or `audit` for observer-only users;
@@ -112,39 +108,40 @@ Re-run it whenever enrollment changes.
 
 ## 4. Create assignment groups and assignments
 
-Describe the term in TOML (see `assignments.toml`):
+Fill in two sheets, leaving `canvas_id` blank:
 
-```toml
-[assignments]
-hw0 = { type = "homework", title = "Homework 0", max_points = 100.0, deadline = 2026-09-23 23:59:59, late = 2026-10-07 23:59:59 }
-
-[grade-weights]   # fractions of the final grade
-homework = 0.2
-quiz = 0.1
-```
-
-```sh
-uv run python examples/initialize_course.py COURSE_ID course.xlsx examples/assignments.toml
-```
-
-- For each `grade-weights` entry, the script creates a Canvas assignment
-  group (weight × 100). It reuses a group if one with that name exists.
-- For each new assignment, it creates the Canvas assignment
-  (`deadline` → `due_at`, `late` → `lock_at`).
-- For assignments that already exist, it only updates `gradescope_id`, so
-  re-running is safe.
-- It saves the workbook when done.
-
-The keys in `[assignments]` (e.g. `hw0`) are **local assignment IDs**: the
-same IDs used in export filenames and policies. `type` must be one of
-`homework, quiz, exam, project, final, midterm, lab, participation, other`.
-
-To do the same thing in Python:
+- `assignment_groups`: one row per `type`, with its `weight` in percent.
+- `assignments`:
+  - `id` is the **local assignment ID** (e.g. `hw1`), used in export
+    filenames and policies. **It is also the title on Canvas.**
+  - `title` is a description for your own use. It isn't sent to Canvas.
+  - `due_at` and `lock_at` (last day for late work) look like
+    `2026-09-23 23:59`, in the course's time zone. Without a time, they mean
+    the end of that day.
 
 ```python
-cm.canvas.create_assignment_group("quiz", 10)
-cm.canvas.create_assignment("quiz1", "Quiz 1", "quiz", 10, gradescope_id=None,
-                            assignment_group_id=GROUP_CANVAS_ID)
+cm.canvas.enable_assignment_group_weights()      # once per course
+cm.canvas.sync_assignments(dry_run=True)         # preview, changes nothing
+cm.canvas.sync_assignments()
+cm.save()
+```
+
+- Current Canvas data is fetched first, and only differences are sent. Both
+  calls return the list of changes.
+- **The workbook wins:** a due date changed on Canvas is set back, so change
+  it in the workbook. Blank cells leave the Canvas value as it is.
+- A row without a `canvas_id` is linked to the Canvas assignment whose title
+  is exactly its `id`, or created. So re-running is safe, also after it
+  failed partway.
+- Once linked, an assignment can be renamed on Canvas: titles are never
+  changed. For an assignment that already exists under another title, enter
+  its `canvas_id` in the workbook first.
+- Assignment types without a group get one, without a weight.
+
+To add or delete a single assignment in Python:
+
+```python
+cm.canvas.create_assignment("quiz1", "Quiz 1", "quiz", 10, due_at="2026-10-01")
 cm.canvas.delete_assignment("quiz1")   # Canvas first, then local + its data
 ```
 
@@ -161,7 +158,7 @@ Download from Gradescope and name the files with the local assignment ID:
 
 ```
 course/
-├── course.xlsx
+├── data.xlsx
 └── exports/
     ├── scores-hw0.csv
     └── evaluations-hw0/
@@ -216,13 +213,8 @@ Gradescope ID, and any number of rows can be `external`.
 
 ## 6. Configure grading policies
 
-Policies live in Python, not the database. **Register them in every session**
-before building grades (see `policies.py`):
-
-```python
-from policies import configure_policies
-configure_policies(cm)
-```
+Policies live in `configure_policies` in the config file, and are registered
+each time the course is opened. `examples/policies.py` is a full example.
 
 Each policy has a unique `priority`, and lower priorities run first.
 `policies.py` uses:
@@ -315,15 +307,21 @@ for g in cm.get_rows(Grade):
 ## 9. Upload to Canvas
 
 ```python
+cm.canvas.diff_grades("hw0")                            # preview, changes nothing
 cm.canvas.upload_grades("hw0")                          # with comments
 cm.canvas.upload_grades("quiz1", include_comments=False)
 ```
 
+- **Only differences are sent.** Current Canvas grades are fetched first, so
+  repeating an upload is safe. Both functions return the list of changes.
 - **What gets posted:** each student's `score`, or `excuse` if excused.
   Students with NULL (ungraded) scores are left out, so their Canvas grades
   stay as they are.
-- **Comments:** each upload adds a **new** Canvas comment. Use
-  `include_comments=False` on repeat uploads.
+- **Comments** end with `(generated by courseutils)`. When one changes,
+  earlier comments with that line are deleted and the new one is posted. All
+  other comments are left alone, including those uploaded by courseutils
+  <= 0.4.2, which don't have it. `include_comments=False` leaves every
+  comment as it is.
 - It waits for Canvas to finish, and raises if the upload fails or takes
   longer than `timeout` (600 s).
 
@@ -335,14 +333,13 @@ assignment.
 Close the workbook in Excel first: saving refuses while Excel has it open.
 
 ```python
-with CourseManager(COURSE_ID, Path("course.xlsx")) as cm:
-    configure_policies(cm)
+with load_config(find_config()).open() as cm:
     cm.canvas.pull_students()
     for aid in ("hw3", "quiz3"):
         cm.gradescope.load_assignment_data(aid)
     cm.build_grades()
     for aid in ("hw3", "quiz3"):
-        cm.canvas.upload_grades(aid, include_comments=False)
+        cm.canvas.upload_grades(aid)
 # saved here, unless something above raised
 ```
 
@@ -374,10 +371,13 @@ holding an Excel table with the column names in the first row.
 - **Formulas** aren't allowed in table columns. In columns you add, they
   are kept as written.
 - **Saving:**
-  - `cm.save()` refuses if the file changed since it was loaded (e.g. you
-    saved it in Excel meanwhile), or Excel has it open. `cm.save(force=True)`
-    overrides.
-  - The previous file is kept as `course.xlsx.bak`.
+  - `cm.save()` refuses if the file's contents changed since it was loaded
+    (e.g. you saved it in Excel meanwhile), or Excel has it open.
+    `cm.save(force=True)` overrides.
+  - If saving fails, for that or any other reason, your changes go to
+    `data.xlsx.unsaved` instead, and the error says why. Rename it to end in
+    `.xlsx` to open it.
+  - The previous file is kept as `data.xlsx.bak`.
 - Loading and saving take a few seconds for a full term.
 
 ### What a save keeps
@@ -393,7 +393,7 @@ including sheets you add.
 | Named ranges, cell notes, Excel tables | Images, unless Pillow is installed (it isn't a dependency) |
 | Charts, though Excel-made charts are rebuilt and some styling may change | Threaded comments become plain notes |
 
-If something is lost, restore it from `course.xlsx.bak` (which holds only
+If something is lost, restore it from `data.xlsx.bak` (which holds only
 the previous save). To be safe, keep charts, pictures and dashboards in a
-separate workbook that refers to `course.xlsx`; courseutils never touches
+separate workbook that refers to `data.xlsx`; courseutils never touches
 that file.

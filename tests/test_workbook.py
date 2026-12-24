@@ -2,18 +2,21 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import openpyxl
 
 from courseutils import CourseManager
-from courseutils.models import Grade, GradeOperation, Student, Submission
+from courseutils.models import Assignment, Grade, Student, Submission
 from courseutils.policy import DropPolicy
 from courseutils.workbook import (
     GENERATED_NOTE,
     TABLE_ORDER,
     WorkbookConflictError,
     WorkbookError,
+    WorkbookSaveError,
     convert_sqlite,
 )
 
@@ -29,8 +32,9 @@ def populate(conn):
           ('00123', 1, 'One, S', 'S One', 's1@example.edu', 1, 1, 'enrolled'),
           ('s2', 2, 'Two, S', 'S Two', 's2@example.edu', NULL, NULL, 'audit');
         INSERT INTO assignments VALUES
-          ('quiz1', 11, NULL, 'Quiz 1', 'quiz', 10),
-          ('hw1', 12, 99, 'Homework 1', 'homework', NULL);
+          ('quiz1', 11, NULL, 'Quiz 1', 'quiz', 10, NULL, NULL),
+          ('hw1', 12, 99, 'Homework 1', 'homework', NULL,
+           '2026-09-23 23:59', NULL);
         INSERT INTO assignment_groups VALUES ('quiz', 21, 0.25);
         INSERT INTO submissions VALUES
           ('00123', 'quiz1', 7, 'Graded', '101', '2026-01-01', '36:00:00', 1, 1, 'x'),
@@ -241,11 +245,22 @@ class WorkbookTests(unittest.TestCase):
     def test_save_conflicts(self):
         self.create()
         cm = self.course()
-        self.edit(lambda wb: None)  # someone saved the file meanwhile
+        # e.g. a mounted drive changed the time but not the contents
+        os.utime(self.path, (1, 1))
+        cm.save()
 
-        with self.assertRaises(WorkbookConflictError):
+        # someone edited the file meanwhile
+        self.edit(lambda wb: wb.create_sheet("Notes"))
+
+        edited = self.path.read_bytes()
+        unsaved = self.root / "course.xlsx.unsaved"
+        with self.assertRaisesRegex(WorkbookConflictError, "xlsx.unsaved"):
             cm.save()
+        # both versions are kept
+        self.assertEqual(self.path.read_bytes(), edited)
+        self.assertTrue(unsaved.exists())
         cm.save(force=True)
+        self.assertFalse(unsaved.exists())  # superseded
         cm.save()  # the stamp is refreshed after saving
 
         lock = self.root / "~$course.xlsx"
@@ -253,8 +268,89 @@ class WorkbookTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkbookConflictError, "open in Excel"):
             cm.save()
         lock.unlink()
+        # a later session does not overwrite unsaved changes
+        cm.close()
+        cm = self.course()
+        lock.touch()
+        with self.assertRaises(WorkbookConflictError) as raised:
+            cm.save()
+        self.assertEqual(
+            raised.exception.recovery_path, self.root / "course.xlsx.unsaved2")
+        lock.unlink()
         cm.close()
         self.assertTrue((self.root / "course.xlsx.bak").exists())
+
+    def test_failed_write_is_saved_elsewhere(self):
+        self.create()
+        before = self.path.read_bytes()
+        replace = os.replace
+
+        def fail(*blocked):
+            def fake(source, target):
+                if Path(target).parent in blocked and (
+                        len(blocked) > 1 or Path(target) == self.path):
+                    raise PermissionError(13, "in use", str(target))
+                replace(source, target)
+            return patch("courseutils.workbook.os.replace", fake)
+
+        cm = self.course()
+        cm.db_conn.execute("UPDATE students SET name = 'Changed'")
+        with fail(self.root), self.assertRaisesRegex(
+                WorkbookSaveError, "in use") as raised:
+            cm.save()
+        self.assertEqual(self.path.read_bytes(), before)
+        recovered = self.root / "recovered.xlsx"
+        raised.exception.recovery_path.rename(recovered)
+        with CourseManager(1, recovered) as other:
+            self.assertEqual(
+                {s.name for s in other.get_rows(Student)}, {'Changed'})
+
+        # e.g. the drive is gone
+        home = self.root / "home"
+        with patch("courseutils.workbook.Path.home", return_value=home):
+            with fail(self.root, None), \
+                    self.assertRaises(WorkbookSaveError) as raised:
+                cm.save()
+            self.assertEqual(
+                raised.exception.recovery_path, home / "course.xlsx.unsaved")
+            with fail(self.root, home), \
+                    self.assertRaisesRegex(WorkbookSaveError, "NOT saved"):
+                cm.save()
+        cm.close()
+        self.assertEqual(list(self.root.glob(".*.xlsx")), [])
+
+    def test_assignments_entered_by_hand(self):
+        with self.course():
+            pass
+
+        def fill(wb):
+            header = self.header(wb['assignments'])
+            for row, values in enumerate([
+                {'id': 'hw1', 'type': 'homework', 'max_points': 100,
+                 'due_at': datetime(2026, 9, 23, 23, 59, 59)},
+                {'id': 'hw2', 'type': 'homework', 'due_at': '2026-10-01'},
+            ], start=2):
+                for name, value in values.items():
+                    wb['assignments'].cell(row, header.index(name) + 1, value)
+        self.edit(fill)
+
+        with self.course() as cm:
+            self.assertEqual(
+                [(a.id, a.canvas_id, a.title, a.due_at)
+                 for a in cm.get_rows(Assignment)],
+                [('hw1', None, None, '2026-09-23T23:59:59'),
+                 ('hw2', None, None, '2026-10-01')])
+
+        due = None
+
+        def break_date(wb):
+            wb['assignments'].cell(
+                2, self.header(wb['assignments']).index('due_at') + 1, due)
+        for due in ('9/23/2026 11:59 PM', 'now', '2026-99-99'):
+            self.edit(break_date)
+            with self.subTest(due), self.assertRaisesRegex(
+                    WorkbookError, "assignments row 2: .*must look like 2026"):
+                self.course()
 
     def test_context_manager_discards_on_error(self):
         self.create()

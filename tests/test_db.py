@@ -27,6 +27,7 @@ class MigrationTests(unittest.TestCase):
             INSERT INTO students VALUES
               ('s1', 1, 'One, S', 'S One', 's1@example.edu', NULL, NULL, 'enrolled');
             INSERT INTO assignments VALUES ('q1', 1, NULL, 'Quiz 1', 'quiz', 10);
+            INSERT INTO assignment_groups VALUES ('quiz', 5, 10);
             INSERT INTO submissions VALUES
               ('s1', 'q1', 7, 'Graded', 101, '', '0:00:00', 0, 1, '2026-01-01');
             INSERT INTO grades VALUES ('s1', 'q1', 7, 'kept');
@@ -59,6 +60,12 @@ class MigrationTests(unittest.TestCase):
             db_conn.execute("SELECT submission_id FROM submissions").fetchone()[0],
             '101',
         )
+        self.assertEqual(
+            tuple(db_conn.execute("SELECT * FROM assignments").fetchone()),
+            ('q1', 1, None, 'Quiz 1', 'quiz', 10, None, None))
+        self.assertEqual(
+            tuple(db_conn.execute("SELECT * FROM assignment_groups").fetchone()),
+            ('quiz', 5, 10))
         # submission IDs need not be unique (external data, group submissions)
         db_conn.executescript("""
             INSERT INTO students VALUES

@@ -28,11 +28,14 @@ class Student(NamedTuple):
 
 class Assignment(NamedTuple):
     id: str
-    canvas_id: int
+    # None until synced to canvas
+    canvas_id: int | None
     gradescope_id: int | None
-    title: str
+    title: str | None
     type: str
     max_points: float | None
+    due_at: str | None = None
+    lock_at: str | None = None
 
 
 class Submission(NamedTuple):

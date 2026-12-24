@@ -5,6 +5,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Iterable, Mapping, TypeVar
 
 from . import db
+from .errors import CourseDataError, PolicyError
 from .models import (
     Assignment,
     Grade,
@@ -61,7 +62,7 @@ class CourseManager:
                 "courseutils.workbook.convert_sqlite(db_path, xlsx_path)"
                 if path.suffix.lower() in {".db", ".sqlite", ".sqlite3"} else ""
             )
-            raise ValueError(f"course data must be an .xlsx workbook: {path}{hint}")
+            raise CourseDataError(f"course data must be an .xlsx workbook: {path}{hint}")
         self.course_id = course_id
         self.path = path
         self.root = Path.cwd() if not root else root
@@ -77,7 +78,8 @@ class CourseManager:
         """
         Write the course data back to the workbook.
 
-        The previous file is kept as ``<name>.bak``.
+        The previous file is kept as ``<name>.bak``. If the workbook cannot
+        be saved, the data goes to ``<name>.unsaved`` and an error is raised.
 
         :param force:  save even if the workbook changed on disk since it was
                        loaded or last saved, or appears to be open in Excel
@@ -144,12 +146,12 @@ class CourseManager:
         """
         policies = list(policies)
         if any(policy.course is not self for policy in policies):
-            raise ValueError("policy belongs to a different course manager")
+            raise PolicyError("policy belongs to a different course manager")
         if len({policy.id for policy in policies}) != len(policies):
-            raise ValueError("policy IDs must be unique")
+            raise PolicyError("policy IDs must be unique")
         # grade_operations enforces UNIQUE (sid, assignment_id, priority)
         if len({policy.priority for policy in policies}) != len(policies):
-            raise ValueError("policy priorities must be unique")
+            raise PolicyError("policy priorities must be unique")
         self._policies = sorted(policies, key=lambda policy: policy.priority)
 
     def add_operation(
@@ -214,7 +216,7 @@ class CourseManager:
         for policy in self._policies:
             existing = policies_by_type.get(policy.type)
             if existing is not None and type(existing) is not type(policy):
-                raise ValueError(
+                raise PolicyError(
                     f"multiple policy classes handle operation type {policy.type}"
                 )
             policies_by_type.setdefault(policy.type, policy)
@@ -233,7 +235,7 @@ class CourseManager:
                 for operation in policy.generate_operations():
                     key = (operation.sid, operation.assignment_id, policy.priority)
                     if key in manual_keys:
-                        raise ValueError(
+                        raise PolicyError(
                             f"policy {policy.id} generated an operation for "
                             f"{operation.sid}/{operation.assignment_id} at "
                             f"priority {policy.priority}, which conflicts with "
@@ -327,16 +329,16 @@ class CourseManager:
                     else:
                         policy = policies_by_id.get(operation.policy)
                     if policy is None:
-                        raise ValueError(
+                        raise PolicyError(
                             f"no registered policy handles operation {operation.id}"
                         )
                     if policy.type != operation.type:
-                        raise ValueError(
+                        raise PolicyError(
                             f"policy {policy.id} cannot handle operation {operation.id}"
                         )
                     parameters = json.loads(operation.parameters)
                     if not isinstance(parameters, dict):
-                        raise ValueError(
+                        raise PolicyError(
                             f"operation {operation.id} parameters must be an object"
                         )
                     context = contexts[(operation.sid, operation.assignment_id)]
