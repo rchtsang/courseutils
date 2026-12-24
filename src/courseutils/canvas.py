@@ -545,7 +545,6 @@ class CanvasManager:
         assignment_id: str,
         include_comments: bool = True,
         timeout: float = 600,
-        on_progress: Callable[[canvasapi.progress.Progress], None] | None = None,
     ) -> list[GradeChange]:
         """
         Uploads grades that differ from canvas
@@ -573,8 +572,6 @@ class CanvasManager:
         :type       include_comments:   bool
         :param      timeout:            seconds to wait for Canvas to finish
         :type       timeout:            float
-        :param      on_progress:        called with the progress object each
-                                        time Canvas is asked for its state
         :returns:   the changes made; empty if canvas was up to date
         :rtype:     list[GradeChange]
         """
@@ -598,8 +595,6 @@ class CanvasManager:
         progress = assignment.submissions_bulk_update(grade_data=grade_data)
         deadline = monotonic() + timeout
         while True:
-            if on_progress is not None:
-                on_progress(progress)
             state = getattr(progress, 'workflow_state', None)
             if state == 'completed':
                 break

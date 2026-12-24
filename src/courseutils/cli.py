@@ -14,6 +14,8 @@ from zoneinfo import ZoneInfo
 import typer
 from rich.console import Console
 from rich.markup import escape
+from rich.progress import (
+    Progress, SpinnerColumn, TextColumn, TimeElapsedColumn)
 from rich.table import Table
 
 from . import CourseManager
@@ -358,15 +360,30 @@ def push(
 
         with saving(cm):
             for id, differences in changes.items():
-                with error_console.status(f"Pushing {escape(id)}") as spinner:
+                with elapsed_time(f"Pushing {escape(id)}"):
                     # also if there are no differences: it records that
-                    done = cm.canvas.upload_grades(
-                        id, comments, on_progress=lambda progress: spinner.update(
-                            f"Pushing {escape(id)}: "
-                            f"{getattr(progress, 'completion', None) or 0:.0f}%"))
+                    done = cm.canvas.upload_grades(id, comments)
                 if done:
                     console.print(
                         f"[green]{escape(id)}[/]  pushed {len(done)} change(s)")
+
+
+@contextmanager
+def elapsed_time(message: str) -> Iterator[None]:
+    """
+    Show a spinner and the time since it started, which stays when it is done.
+
+    For pushes: the completion Canvas reports for them stays at 0% until they
+    are done.
+    """
+    with Progress(
+        SpinnerColumn(finished_text="[green]✓[/]"),
+        TextColumn("{task.description}"), TimeElapsedColumn(),
+        console=error_console, disable=not error_console.is_terminal,
+    ) as progress:
+        task = progress.add_task(message, total=None)
+        yield
+        progress.update(task, total=1, completed=1)
 
 
 def print_grade_changes(

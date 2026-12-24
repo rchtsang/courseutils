@@ -688,13 +688,6 @@ class UploadGradesTests(unittest.TestCase):
         self.assertEqual(assignment.server.deleted, [])
         self.assertIsNone(assignment.grade_data)
 
-    def test_upload_reports_progress(self):
-        states = []
-        self.upload(
-            FakeProgress(['queued', 'running', 'completed']),
-            on_progress=lambda progress: states.append(progress.workflow_state))
-        self.assertEqual(states, ['queued', 'running', 'completed'])
-
     def test_unknown_assignment(self):
         with self.assertRaisesRegex(CourseUtilsError, 'no such assignment: hw9'):
             self.canvas.upload_grades('hw9')
