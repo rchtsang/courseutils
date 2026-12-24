@@ -1,3 +1,31 @@
+"""
+Read and change the Canvas course, through ``cm.canvas``.
+
+It connects when ``cm.canvas`` is first used, with the access token in the
+CANVAS_TOKEN environment variable. These examples are not run as tests, since
+they need a real course.
+
+Reading::
+
+    cm.canvas.fetch_grades()                        # the whole gradebook
+    cm.canvas.diff_grades("hw1")                    # what an upload would do
+    cm.canvas.sync_assignments(dry_run=True)        # what a sync would do
+
+Changing Canvas (only differences are sent, so all can be repeated)::
+
+    cm.canvas.upload_grades("hw1")
+    cm.canvas.sync_assignments()
+    cm.canvas.create_assignment("quiz2", None, "quiz", 10, due_at="2026-10-01")
+    cm.canvas.delete_assignment("quiz2")
+
+Changing the workbook::
+
+    cm.canvas.pull_students()                       # update the roster
+
+Save the workbook after each of these except reading. For anything else,
+``cm.canvas.course`` is the ``canvasapi`` course object.
+"""
+
 import os
 import re
 import sqlite3 as sql
@@ -649,15 +677,18 @@ class CanvasManager:
         be removed from or added to the workbook by hand. Only their ids are
         looked up, see :meth:`sync_sections`.
 
-        :returns:   names of the sections that were skipped
+        :returns:   names of the Canvas sections that are not in the tables
         """
+        sections = sorted(self.course.get_sections(), key=lambda s: s.name)
         if self.db_conn.execute("""
             SELECT 1 FROM sections UNION ALL SELECT 1 FROM lab_sections
         """).fetchone():
             self.sync_sections()
-            return []
+            known = {row['id'] for row in self.db_conn.execute("""
+                SELECT id FROM sections UNION ALL SELECT id FROM lab_sections
+            """)}
+            return [s.name for s in sections if s.id not in known]
 
-        sections = sorted(self.course.get_sections(), key=lambda s: s.name)
         matches = {
             section.id: STEVENS_SECTION_PTRN.search(section.name)
             for section in sections

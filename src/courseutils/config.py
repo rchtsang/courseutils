@@ -4,15 +4,13 @@
 time the course is opened, so its values may be computed.
 """
 
-import importlib.util
-import sys
-import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 from . import CourseManager
 from .errors import ConfigError, EmptyRosterError
+from .userfile import load_file
 from .workbook import check_not_open
 
 CONFIG_NAME = "course_config.py"
@@ -67,6 +65,11 @@ def find_config(directory: Path | None = None) -> Path:
     """
     Find the config file of the course a directory belongs to.
 
+    >>> from courseutils.example import example_course
+    >>> cm = example_course()
+    >>> find_config(cm.root / "exports").name
+    'course_config.py'
+
     :param directory:  where to start; defaults to the current directory.
         Its parents are searched too.
     :raises ConfigError: if there is none
@@ -86,29 +89,20 @@ def load_config(path: Path) -> CourseConfig:
     """
     Run a config file and read its values.
 
+    >>> from courseutils.example import example_course
+    >>> example = example_course()
+    >>> config = load_config(find_config(example.root))
+    >>> config.canvas_id, config.workbook.name
+    (1, 'data.xlsx')
+    >>> with config.open() as cm:
+    ...     cm.build_grades()
+
     :raises ConfigError: if it fails or has invalid values
     """
     path = Path(path).resolve()
     if not path.is_file():
         raise ConfigError(f"config file not found: {path}")
-    # let the config import modules next to it, without letting them hide
-    # installed ones
-    if str(path.parent) not in sys.path:
-        sys.path.append(str(path.parent))
-    spec = importlib.util.spec_from_file_location("course_config", path)
-    module = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(module)
-    except SyntaxError as error:
-        raise ConfigError(
-            f"{error.filename}:{error.lineno}: {error.msg}") from error
-    except Exception as error:
-        lines = [
-            frame.lineno for frame in traceback.extract_tb(error.__traceback__)
-            if frame.filename == str(path)
-        ]
-        where = f"{path}:{lines[-1]}" if lines else str(path)
-        raise ConfigError(f"{where}: {type(error).__name__}: {error}") from error
+    module = load_file(path, "course_config", ConfigError)
 
     canvas_id = getattr(module, "CANVAS_ID", None)
     if type(canvas_id) is not int:
@@ -142,7 +136,7 @@ class SetupResult:
     created: list[Path]
     # rows now in each of the sections, lab_sections and students sheets
     counts: dict[str, int]
-    # names of Canvas sections that were not added
+    # names of Canvas sections that are not in the workbook
     skipped_sections: list[str]
     # why no students were pulled, if so
     roster_problem: str | None

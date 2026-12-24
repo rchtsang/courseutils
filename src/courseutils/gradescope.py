@@ -1,3 +1,18 @@
+"""
+Read Gradescope exports, through ``cm.gradescope``.
+
+``cm.import_assignment("hw1")`` is all that is needed if an assignment is exactly
+one Gradescope assignment. Otherwise, a script (``course script hw1``) can read
+exports with :meth:`GradescopeManager.process_scores` and calculate its own
+scores.
+
+Exports go in ``cm.grading_path``, named by the local assignment id:
+
+- ``scores-hw1.csv``: "Download Grades" as CSV
+- ``evaluations-hw1/``: "Export Evaluations", unzipped. Optional: it adds the
+  graders' comments.
+"""
+
 import re
 import sqlite3 as sql
 import csv
@@ -118,6 +133,23 @@ class GradescopeManager:
         Submissions have every recognized column (e.g. ``name`` and
         ``email``), and the score on question N as ``qN``. Scores are None if
         blank.
+
+        This does not store anything. For example, to only count question 2:
+
+        >>> from courseutils.example import example_course
+        >>> from courseutils.scores import score_record
+        >>> cm = example_course()
+        >>> data = cm.gradescope.process_scores(
+        ...     cm.grading_path / "scores-hw1.csv", "hw1")
+        >>> [question["name"] for question in data["questions"]]
+        ['1', '2']
+        >>> records = [
+        ...     score_record(row["sid"], row["q2"], lateness=row["lateness"])
+        ...     for row in data["submissions"]]
+        >>> [record["score"] for record in records]
+        [50.0, 50.0, None]
+        >>> cm.import_scores("hw1", records)
+        []
 
         :param      path:               scores csv file
         :type       path:               Path
@@ -259,6 +291,14 @@ class GradescopeManager:
     ) -> dict[str,list[dict]]:
         """
         Process a directory of gradescope-exported evaluations for an assignment
+
+        >>> from courseutils.example import example_course
+        >>> cm = example_course()
+        >>> data = cm.gradescope.process_evaluations(
+        ...     cm.grading_path / "evaluations-hw1", "hw1")
+        >>> [(row["sid"], row["question"], row["score"], row["comments"])
+        ...  for row in data["question_scores"] if row["comments"]]
+        [('1002', '2', 50.0, 'missing units')]
 
         :param      directory:          directory of evaluation csv files
         :type       directory:          Path

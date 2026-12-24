@@ -18,6 +18,7 @@ import openpyxl
 from canvasapi.course import Course
 from rich.console import Console
 from test_canvas import FakeAssignmentServer, FakeResponse
+from test_gradescope import SCORES_HEADER, write_csv
 
 from courseutils import cli, scores
 from courseutils.config import CONFIG_NAME, load_config
@@ -45,6 +46,10 @@ class FakeCanvasServer(FakeAssignmentServer):
             'apply_assignment_group_weights': False,
         }
         self.users = [user(1, 10), user(2, 10)]
+        # assignment id -> user id -> submission
+        self.grades = {}
+        self.uploads = []
+        self.last_comment = 0
         self.sections = [
             {'id': 20, 'name': '2026F CPE 487-LA', 'students': [{'id': 1}]},
             {'id': 10, 'name': '2026F CPE 487-A',
@@ -58,12 +63,49 @@ class FakeCanvasServer(FakeAssignmentServer):
             self.writes.append((method, 'course', dict(_kwargs)))
             self.course['apply_assignment_group_weights'] = True
             return FakeResponse(self.course)
+        if endpoint.endswith('/submissions') and method == 'GET':
+            return FakeResponse(self.submissions(endpoint.split('/')[3]))
+        if endpoint.endswith('/submissions/update_grades'):
+            return self.update_grades(endpoint.split('/')[3], _kwargs)
+        if '/comments/' in endpoint and method == 'DELETE':
+            *_, assignment_id, _, user_id, _, comment_id = endpoint.split('/')
+            submission = self.grades[assignment_id][int(user_id)]
+            submission['submission_comments'] = [
+                comment for comment in submission['submission_comments']
+                if comment['id'] != int(comment_id)]
+            return FakeResponse({})
         if method == 'GET' and endpoint == 'courses/1/search_users':
             return FakeResponse(self.users)
         if method == 'GET' and endpoint == 'courses/1/sections':
             return FakeResponse(self.sections)
         return super().request(
             method, endpoint, headers, use_auth, _url, _kwargs, json, **kwargs)
+
+
+    def submissions(self, assignment_id):
+        return list(self.grades.get(assignment_id, {}).values())
+
+    def update_grades(self, assignment_id, fields):
+        """Store uploaded grades as Canvas would."""
+        if self.fail_on == assignment_id:
+            raise ConnectionError('Canvas unavailable')
+        self.uploads.append(assignment_id)
+        for name, value in fields:
+            user_id, field = re.fullmatch(
+                r'grade_data\[(\d+)\]\[(\w+)\]', name).groups()
+            submission = self.grades.setdefault(assignment_id, {}).setdefault(
+                int(user_id), {
+                    'user_id': int(user_id), 'score': None, 'excused': False,
+                    'submission_comments': []})
+            if field == 'posted_grade':
+                submission.update(score=float(value), excused=False)
+            elif field == 'excuse':
+                submission['excused'] = True
+            else:
+                self.last_comment += 1
+                submission['submission_comments'].append({
+                    'id': self.last_comment, 'author_id': 900, 'comment': value})
+        return FakeResponse({'id': 1, 'workflow_state': 'completed'})
 
 
 class CliTests(unittest.TestCase):
@@ -143,7 +185,7 @@ class CliTests(unittest.TestCase):
         output = self.ok('setup', 'cpe487', '--canvas-id', '1')
 
         self.assertIn('1 section(s), 1 lab section(s) and 2 student(s)', output)
-        self.assertIn('unusual names: Course staff', output)
+        self.assertIn('not in the workbook: Course staff', output)
         self.assertIn('course init', output)
         self.assertEqual(self.server.writes, [])
         self.assertEqual(
@@ -275,7 +317,7 @@ class CliTests(unittest.TestCase):
         for name in ('~$data.xlsx', '.~lock.data.xlsx#'):
             lock = self.course / name
             lock.touch()
-            for command in (['init', '--yes'], ['status'],
+            for command in (['init', '--yes'], ['status'], ['pull'],
                             ['setup', '.', '--canvas-id', '1']):
                 with self.subTest(name=name, command=command):
                     code, output = self.run_cli(*command)
@@ -369,6 +411,208 @@ class CliTests(unittest.TestCase):
         self.assertTrue((self.root / 'course.xlsx').exists())
         self.assertIn("already exists", self.run_cli(
             'migrate', str(self.root / 'course.db'))[1])
+
+    def test_pull(self):
+        self.setup_course()
+        before = self.workbook.read_bytes()
+        output = self.ok('pull')
+        self.assertIn('already up to date', output)
+        self.assertIn('not in the workbook: Course staff', output)
+        self.assertEqual(self.workbook.read_bytes(), before)
+
+        # one leaves, one changes lab, one joins
+        self.server.users = [
+            user(2, 10, email='new@example.edu'), user(3, 10)]
+        self.server.sections[0]['students'] = [{'id': 2}]
+        self.server.sections[1]['students'] = [{'id': 2}, {'id': 3}]
+        output = self.ok('pull')
+
+        self.assertIn('1 student(s) added\n  User 3\n', output)
+        self.assertIn('2 student(s) changed\n', output)
+        self.assertIn('User 1: status enrolled -> dropped\n', output)
+        self.assertIn('email s2@example.edu -> new@example.edu', output)
+        self.assertIn('lab section none -> 2026F CPE 487-LA', output)
+        self.assertEqual(self.rows("SELECT sid, status FROM students"), [
+            ('s1', 'dropped'), ('s2', 'enrolled'), ('s3', 'enrolled')])
+        self.assertEqual(self.server.writes, [])
+
+    def test_pull_first_roster(self):
+        users, self.server.users = self.server.users, []
+        output = self.ok('setup', 'cpe487', '--canvas-id', '1')
+        self.assertIn('Run `course pull`', output)
+        os.chdir(self.course)
+
+        self.assertEqual(self.run_cli('pull')[0], 1)
+        self.server.users = users
+        self.assertIn('2 student(s) added\n', self.ok('pull'))
+
+    def start_grading(self):
+        """Set up a course with published assignments and a hw1 export."""
+        self.setup_course()
+        self.fill_in()
+        self.ok('init', '--yes')
+        for assignment in self.server.objects['assignments'].values():
+            assignment['published'] = True
+        self.export('hw1', {'s1': 80, 's2': 90})
+
+    def export(self, id, scores_by_sid):
+        write_csv(self.course / 'exports' / f'scores-{id}.csv', SCORES_HEADER, [
+            [sid, sid, f'{sid}@example.edu', '', '4', score, '100', 'Graded',
+             '1', '', '0:00:00', '1', '1']
+            for sid, score in scores_by_sid.items()])
+
+    def test_import_build_push(self):
+        self.start_grading()
+
+        output = self.ok('import', 'hw1')
+        self.assertIn('2 submission(s), 2 new or changed', output)
+        self.assertIn('changed: hw1; run `course build`', output)
+
+        code, output = self.run_cli('push')
+        self.assertEqual(code, 1)
+        self.assertIn('hw1 are out of date', output)
+
+        output = self.ok('build')
+        self.assertIn('hw1  2 grade(s) new or changed', output)
+        self.assertIn('hw1 (2); run `course push`', output)
+
+        code, output = self.run_cli('push', stdin='n\n')
+        self.assertEqual(code, 1)
+        self.assertIn('hw1  2 new grade(s), 2 comment(s) to post', output)
+        self.assertEqual(self.server.uploads, [])
+
+        output = self.ok('push', stdin='y\n')
+        self.assertIn('pushed 2 change(s)', output)
+        self.assertNotIn('Reminders', output)
+        self.assertIn('No grades changed', self.ok('push'))
+        self.assertEqual(self.server.uploads, ['100'])
+
+        # everything is safe to repeat, and leaves the file alone
+        before = self.workbook.read_bytes()
+        self.assertIn('0 new or changed', self.ok('import', 'hw1', 'hw1'))
+        self.assertIn('already up to date', self.ok('build'))
+        self.assertEqual(self.workbook.read_bytes(), before)
+        self.assertIn('already has these grades', self.ok('push', 'hw1'))
+        self.assertEqual(self.server.uploads, ['100'])
+
+        # a regrade
+        self.export('hw1', {'s1': 85, 's2': 90})
+        self.assertIn('1 new or changed', self.ok('import', 'hw1'))
+        self.ok('build')
+        output = self.ok('push', '--yes', '--no-comments')
+        self.assertIn('hw1  1 changed grade(s)\n  User 1: 80 -> 85\n', output)
+        self.assertEqual(self.server.grades['100'][1]['score'], 85)
+
+    def test_import_problems(self):
+        self.start_grading()
+        before = self.workbook.read_bytes()
+        for args, message in {
+            ('hw9',): "'hw9' is not in the assignments sheet",
+            # hw1 is not stored either
+            ('hw1', 'quiz1'): 'no scores found for quiz1',
+        }.items():
+            code, output = self.run_cli('import', *args)
+            self.assertEqual(code, 1)
+            self.assertIn(message, output)
+        self.assertEqual(self.workbook.read_bytes(), before)
+
+        self.export('hw1', {'s1': 80, 's9': 90})
+        output = self.ok('import', 'hw1')
+        self.assertIn('warning: hw1: skipped 1 rows', output)
+        self.assertNotIn('UserWarning', output)
+        self.assertIn('1 submission(s)', output)
+
+    def test_import_prefers_the_script(self):
+        self.start_grading()
+        self.ok('script', 'hw1')
+        script = self.course / 'scripts' / 'scores_hw1.py'
+        code, output = self.run_cli('import', 'hw1')
+        self.assertEqual(code, 1)
+        self.assertRegex(output, r'scores_hw1\.py:\d+: NotImplementedError: fill in')
+
+        script.write_text(script.read_text().replace(
+            'raise NotImplementedError("fill in build_records() first")',
+            'yield score_record("s1", 7, questions={"a": 7})'))
+        output = self.ok('import', 'hw1')
+
+        self.assertIn('scores_hw1.py', output)
+        self.assertEqual(
+            self.rows("SELECT sid, total_score FROM submissions"), [('s1', 7)])
+
+        script.write_text('print("mine")\n')
+        self.assertIn(
+            'no build_records function', self.run_cli('import', 'hw1')[1])
+
+    def test_push_several(self):
+        self.start_grading()
+        self.export('quiz1', {'s1': 8, 's2': 9})
+        self.ok('import', 'hw1', 'quiz1')
+        self.ok('build')
+
+        # unpublished: skipped, unless it was asked for
+        assignments = self.server.objects['assignments']
+        assignments[100]['published'] = False
+        code, output = self.run_cli('push', 'hw1', 'quiz1', '--yes')
+        self.assertEqual(code, 1)
+        self.assertIn('not published', output)
+        self.assertEqual(self.server.uploads, [])
+        output = self.ok('push', '--yes')
+        self.assertIn('warning: skipped hw1', output)
+        self.assertEqual(self.server.uploads, ['101'])
+        self.assertIn('not uploaded to Canvas: hw1 (2)', output)
+
+    def test_push_failure_keeps_what_was_done(self):
+        self.start_grading()
+        self.export('quiz1', {'s1': 8, 's2': 9})
+        self.ok('import', 'hw1', 'quiz1')
+        self.ok('build')
+        self.server.fail_on = '101'
+
+        with self.assertRaises(ConnectionError):
+            self.run_cli('push', '--yes')
+
+        self.assertEqual(
+            self.rows("SELECT DISTINCT assignment_id FROM uploaded_grades"),
+            [('hw1',)])
+        self.server.fail_on = None
+        self.ok('push', '--yes')
+        self.assertEqual(self.server.uploads, ['100', '101'])
+
+    def test_repl(self):
+        self.start_grading()
+
+        with patch.object(cli, 'start_repl', lambda cm: None):
+            self.assertNotIn('Save', self.ok('repl'))
+        query = "SELECT title FROM assignments WHERE id = 'hw1'"
+
+        def edit(cm):
+            cm.db_conn.execute(
+                "UPDATE assignments SET title = 'Pointers' WHERE id = 'hw1'")
+
+        with patch.object(cli, 'start_repl', edit):
+            self.assertIn('Not saved', self.ok('repl', stdin='n\n'))
+            self.assertEqual(self.rows(query), [(None,)])
+            self.assertIn('saved', self.ok('repl', stdin='\n'))
+        self.assertEqual(self.rows(query), [('Pointers',)])
+
+        def edit_and_save(cm):
+            edit(cm)
+            cm.save()
+
+        with patch.object(cli, 'start_repl', edit_and_save):
+            self.assertNotIn('Save the changes', self.ok('repl'))
+
+    def test_repl_session(self):
+        """IPython itself starts with the course defined."""
+        self.setup_course()
+        result = subprocess.run(
+            [sys.executable, '-m', 'courseutils.cli', 'repl'],
+            input='print(len(cm.get_rows(Student)), db is cm.db_conn)\nexit\n',
+            capture_output=True, text=True,
+            env={**os.environ, 'IPYTHONDIR': str(self.root / 'ipython'),
+                 'CANVAS_TOKEN': ''})
+        self.assertIn('2 True', result.stdout, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == '__main__':

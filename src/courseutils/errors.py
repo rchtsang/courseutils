@@ -28,6 +28,10 @@ class GradescopeError(CourseUtilsError, ValueError):
     """A Gradescope export is missing or not in the expected format."""
 
 
+class ScriptError(CourseUtilsError, RuntimeError):
+    """A script that provides an assignment's scores failed."""
+
+
 class CanvasError(CourseUtilsError, RuntimeError):
     """Canvas cannot be used, or is not in the state an operation needs."""
 

@@ -1,6 +1,7 @@
 """Checks that course data is consistent, with itself and with Canvas."""
 
 import sqlite3 as sql
+from collections import Counter, defaultdict
 from typing import TYPE_CHECKING
 
 from .db import round_real
@@ -49,6 +50,12 @@ def pending_uploads(db_conn: sql.Connection) -> dict[str, int]:
     Like an upload, this only considers enrolled students with a score or an
     excused grade.
 
+    >>> from courseutils.example import example_course
+    >>> cm = example_course()
+    >>> cm.build_grades()
+    >>> pending_uploads(cm.db_conn)
+    {'quiz1': 2, 'midterm': 3}
+
     :returns: number of grades per assignment id, without those that have none
     """
     return dict(tuple(row) for row in db_conn.execute("""
@@ -76,31 +83,70 @@ def outdated_grades(cm: "CourseManager") -> list[str]:
     That is so after importing submissions, or changing a policy or a manual
     operation. The grades are built for comparison, then discarded.
 
+    >>> from courseutils.example import example_course
+    >>> cm = example_course()
+    >>> cm.build_grades()
+    >>> _ = cm.import_assignment("hw1")
+    >>> outdated_grades(cm)
+    ['hw1']
+
     :returns: ids of the assignments
     """
-    def grades():
-        return {
-            (row["assignment_id"], row["sid"]): tuple(row)
-            for row in cm.db_conn.execute("SELECT * FROM grades")
-        }
-
-    before = grades()
+    before = grade_rows(cm.db_conn)
     cm.db_conn.execute("SAVEPOINT outdated_grades")
     try:
         cm.build_grades()
-        after = grades()
+        after = grade_rows(cm.db_conn)
     finally:
         cm.db_conn.execute("ROLLBACK TO SAVEPOINT outdated_grades")
         cm.db_conn.execute("RELEASE SAVEPOINT outdated_grades")
-    changed = {
-        key[0] for key in before.keys() | after.keys()
-        if before.get(key) != after.get(key)
+    return list(count_changes(cm.db_conn, before, after))
+
+
+def grade_rows(db_conn: sql.Connection) -> dict[tuple[str, str], tuple]:
+    """Return the grades by assignment id and sid, for :func:`count_changes`."""
+    return {
+        (row["assignment_id"], row["sid"]): tuple(row)
+        for row in db_conn.execute("SELECT * FROM grades")
     }
-    return [
-        row["id"] for row in cm.db_conn.execute(
+
+
+def score_rows(db_conn: sql.Connection) -> dict[tuple[str, str], tuple]:
+    """Return submissions with their question scores, like :func:`grade_rows`."""
+    questions = defaultdict(list)
+    for row in db_conn.execute(
+            "SELECT * FROM question_scores ORDER BY sid, assignment_id, question"):
+        questions[row["assignment_id"], row["sid"]].append(tuple(row))
+    return {
+        (row["assignment_id"], row["sid"]):
+            (tuple(row), questions[row["assignment_id"], row["sid"]])
+        for row in db_conn.execute("""
+            SELECT sid, assignment_id, total_score, status, submission_time,
+                   lateness
+            FROM submissions
+        """)
+    }
+
+
+def count_changes(
+    db_conn: sql.Connection,
+    before: dict[tuple[str, str], tuple],
+    after: dict[tuple[str, str], tuple],
+) -> dict[str, int]:
+    """
+    Count the students whose data differs, for each assignment that has any.
+
+    :param before:  data by assignment id and sid
+    :returns: numbers by assignment id, in the order of the assignments sheet
+    """
+    changed = Counter(
+        key[0] for key in before.keys() | after.keys()
+        if before.get(key) != after.get(key))
+    return {
+        row["id"]: changed[row["id"]] for row in db_conn.execute(
             "SELECT id FROM assignments ORDER BY rowid")
         if row["id"] in changed
-    ]
+    }
 
 
 def find_reminders(cm: "CourseManager") -> list[str]:
@@ -120,13 +166,14 @@ def find_reminders(cm: "CourseManager") -> list[str]:
         if outdated := outdated_grades(cm):
             reminders.append(
                 "grades have to be built again, their submissions or policies "
-                f"changed: {', '.join(outdated)}")
+                f"changed: {', '.join(outdated)}; run `course build`")
     except CourseUtilsError as error:
         reminders.append(f"grades cannot be built: {error}")
 
     if pending := pending_uploads(cm.db_conn):
         reminders.append("grades changed but not uploaded to Canvas: " + ", ".join(
-            f"{id} ({count})" for id, count in pending.items()))
+            f"{id} ({count})" for id, count in pending.items())
+            + "; run `course push`")
 
     try:
         check_weights(cm.db_conn)

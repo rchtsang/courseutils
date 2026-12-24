@@ -522,6 +522,7 @@ class CourseWorkbook:
         self.stamp = stamp
         # where the last failed save went
         self.recovery_path: Path | None = None
+        self._saved_changes = conn.total_changes
 
     # -- loading -------------------------------------------------------------
 
@@ -623,6 +624,12 @@ class CourseWorkbook:
             # superseded by the file just saved
             self.recovery_path.unlink(missing_ok=True)
             self.recovery_path = None
+        self._saved_changes = self.conn.total_changes
+
+    @property
+    def modified(self) -> bool:
+        """Whether rows were written since the last load or save."""
+        return self.conn.total_changes != self._saved_changes
 
     def _write_assignments(self, errors: list[str]):
         """Write the gradebook and the sheet of every assignment."""

@@ -1,6 +1,10 @@
 """The ``course`` command."""
 
+import shutil
+import subprocess
 import sys
+import tempfile
+import warnings
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -13,18 +17,21 @@ from rich.markup import escape
 from rich.table import Table
 
 from . import CourseManager
-from .checks import check_weights, find_reminders
+from .checks import (
+    check_weights, count_changes, find_reminders, grade_rows, outdated_grades,
+    pending_uploads, score_rows)
 from .config import find_config, load_config, setup_course
 from .errors import CourseDataError, CourseUtilsError
 from .scores import create_script
 from .workbook import convert_sqlite, migrate_workbook
 
 if TYPE_CHECKING:
-    from .canvas import SyncChange
+    from .canvas import GradeChange, SyncChange
 
 app = typer.Typer(
     no_args_is_help=True,
-    help="Manage a course's roster, assignments and grades.",
+    help="Manage a course's roster, assignments and grades. `course man` shows "
+    "the manual.",
 )
 console = Console(highlight=False, soft_wrap=True)
 error_console = Console(stderr=True, highlight=False, soft_wrap=True)
@@ -81,6 +88,10 @@ def print_error(error: object):
     error_console.print(f"[bold red]error:[/] {escape(str(error))}")
 
 
+def print_warning(message: object):
+    error_console.print(f"[yellow]warning:[/] {escape(str(message))}")
+
+
 def print_reminders(cm: CourseManager) -> bool:
     """Show what still has to be dealt with; return whether there was any."""
     with error_console.status("Checking for reminders"):
@@ -104,8 +115,8 @@ def setup(
     """
     Create a course directory: a config file, and a workbook with the roster.
 
-    Sections and students are read from Canvas, which is not changed. Repeat
-    it to update the roster; everything else in the workbook is kept.
+    Sections and students are read from Canvas, which is not changed. Use
+    `course pull` to update them later.
     """
     with error_console.status("Reading Canvas"):
         result = setup_course(directory, canvas_id)
@@ -122,14 +133,11 @@ def setup(
         f"\nThe workbook has {counts['sections']} section(s), "
         f"{counts['lab_sections']} lab section(s) and "
         f"{counts['students']} student(s).")
-    if result.skipped_sections:
-        console.print(
-            "Skipped Canvas sections with unusual names: "
-            f"{escape(', '.join(result.skipped_sections))}")
+    print_other_sections(result.skipped_sections)
     if result.roster_problem:
         error_console.print(
             "[yellow]warning:[/] no students were added: "
-            f"{escape(result.roster_problem)}. Run this again to add them later.")
+            f"{escape(result.roster_problem)}. Run `course pull` to add them later.")
 
     if config.path not in result.created:
         with open_course(config.root):
@@ -180,6 +188,278 @@ def init(yes: Yes = False):
             f"The Canvas ids were saved to {escape(str(cm.path))}.")
 
 
+def print_other_sections(names: list[str]):
+    if names:
+        console.print(
+            f"Canvas sections that are not in the workbook: "
+            f"{escape(', '.join(names))}")
+
+
+@app.command()
+def pull():
+    """
+    Update the roster in the workbook from Canvas.
+
+    Adds new students, marks those who left as dropped, and updates names,
+    emails, statuses and sections. Canvas is not changed.
+    """
+    with open_course() as cm:
+        def rows(table, key):
+            return {row[key]: dict(row) for row in cm.db_conn.execute(
+                f"SELECT * FROM {table}")}
+
+        def sections():
+            return rows("sections", "id"), rows("lab_sections", "id")
+
+        before, sections_before = rows("students", "canvas_id"), sections()
+        with error_console.status("Reading Canvas"):
+            others = cm.canvas.pull_sections()
+            cm.canvas.pull_students()
+        after, sections_after = rows("students", "canvas_id"), sections()
+        if (before, sections_before) != (after, sections_after):
+            cm.save()
+
+        added = [after[id] for id in after if id not in before]
+        changed = [(before[id], after[id]) for id in after
+                   if id in before and before[id] != after[id]]
+        names = {
+            id: row["name"] for table in sections_after
+            for id, row in table.items()}
+
+        def show(field, value):
+            if value is None:
+                return "none"
+            return str(names.get(value, value) if field.endswith("section_id")
+                       else value)
+
+        if not added and not changed:
+            console.print("The roster is already up to date.")
+        if added:
+            console.print(f"[green]{len(added)} student(s) added[/]")
+            if before:  # not the whole class
+                for student in added:
+                    console.print(f"  {escape(student['name'])}")
+        if changed:
+            console.print(f"[green]{len(changed)} student(s) changed[/]")
+        for old, new in changed:
+            details = ", ".join(
+                f"{field.removesuffix('_id').replace('_', ' ')} "
+                f"{show(field, old[field])} -> {show(field, new[field])}"
+                for field in new if old[field] != new[field])
+            console.print(f"  {escape(new['name'])}: {escape(details)}")
+        print_other_sections(others)
+
+
+Assignments = Annotated[list[str], typer.Argument(
+    metavar="ASSIGNMENT...", help="Ids in the assignments sheet, e.g. hw1.")]
+
+
+@app.command("import")
+def import_(assignments: Assignments):
+    """
+    Store the scores of assignments in the workbook.
+
+    They come from scripts/scores_<id>.py if there is one (see `course
+    script`), otherwise from the Gradescope export scores-<id>.csv. Repeat it
+    after regrades. If anything is wrong, nothing is stored.
+    """
+    with open_course() as cm:
+        def questions():
+            return [tuple(row) for row in cm.db_conn.execute(
+                "SELECT * FROM questions ORDER BY assignment_id, position, name")]
+
+        before, questions_before = score_rows(cm.db_conn), questions()
+        sources = {
+            id: cm.import_assignment(id)[0] for id in dict.fromkeys(assignments)}
+        after = score_rows(cm.db_conn)
+        changed = count_changes(cm.db_conn, before, after)
+        if changed or questions() != questions_before:
+            cm.save()
+        for id, source in sources.items():
+            total = sum(assignment_id == id for assignment_id, _ in after)
+            console.print(
+                f"[green]{escape(id)}[/]  {total} submission(s), "
+                f"{changed.get(id, 0)} new or changed, from {escape(str(source))}")
+
+
+@app.command()
+def build():
+    """
+    Work out all grades from the scores, policies and manual operations.
+
+    Nothing is sent to Canvas.
+    """
+    with open_course() as cm:
+        def operations():
+            return sorted(map(repr, map(tuple, cm.db_conn.execute("""
+                SELECT sid, assignment_id, type, priority, parameters, policy
+                FROM grade_operations
+            """))))
+
+        before, operations_before = grade_rows(cm.db_conn), operations()
+        cm.build_grades()
+        changed = count_changes(cm.db_conn, before, grade_rows(cm.db_conn))
+        if changed or operations() != operations_before:
+            cm.save()
+        if not changed:
+            console.print("The grades are already up to date.")
+        for id, count in changed.items():
+            console.print(
+                f"[green]{escape(id)}[/]  {count} grade(s) new or changed")
+
+
+@app.command()
+def push(
+    assignments: Annotated[list[str] | None, typer.Argument(
+        metavar="[ASSIGNMENT]...",
+        help="Ids in the assignments sheet. Defaults to every assignment with "
+        "grades that changed since they were last pushed.")] = None,
+    comments: Annotated[bool, typer.Option(
+        "--comments/--no-comments",
+        help="Also push the grade comments, which students can see.")] = True,
+    yes: Yes = False,
+):
+    """
+    Push grades to Canvas.
+
+    Only differences are sent, after showing them. Students without a score,
+    and those not enrolled, are left out.
+    """
+    with open_course() as cm:
+        pending = pending_uploads(cm.db_conn)
+        ids = list(dict.fromkeys(assignments or pending))
+        outdated = outdated_grades(cm)
+        if assignments:
+            outdated = [id for id in outdated if id in ids]
+        if outdated:
+            raise CourseDataError(
+                f"the grades of {', '.join(outdated)} are out of date; run "
+                "`course build` first")
+        if not ids:
+            console.print("No grades changed since they were last pushed.")
+            return
+
+        changes: dict[str, list[GradeChange]] = {}
+        for id in ids:
+            try:
+                with error_console.status(f"Comparing {escape(id)} with Canvas"):
+                    changes[id] = cm.canvas.diff_grades(id, comments)
+            except CourseUtilsError as error:
+                if assignments:
+                    raise
+                # e.g. not published yet, which should not stop the others
+                print_warning(f"skipped {id}: {error}")
+        for id, differences in changes.items():
+            print_grade_changes(cm, id, differences)
+        if any(changes.values()) and not yes:
+            typer.confirm("Make these changes on Canvas?", abort=True)
+        if not changes:
+            return
+
+        with saving(cm):
+            for id, differences in changes.items():
+                with error_console.status(f"Pushing {escape(id)}") as spinner:
+                    # also if there are no differences: it records that
+                    done = cm.canvas.upload_grades(
+                        id, comments, on_progress=lambda progress: spinner.update(
+                            f"Pushing {escape(id)}: "
+                            f"{getattr(progress, 'completion', None) or 0:.0f}%"))
+                if done:
+                    console.print(
+                        f"[green]{escape(id)}[/]  pushed {len(done)} change(s)")
+
+
+def print_grade_changes(
+    cm: CourseManager, assignment_id: str, changes: "list[GradeChange]",
+):
+    """
+    Describe what a push would do to an assignment.
+
+    Grades that replace another one are listed, since those are the ones that
+    can go wrong. New grades are only counted.
+    """
+    name = f"[bold]{escape(assignment_id)}[/]"
+    if not changes:
+        has_grades = cm.db_conn.execute(
+            "SELECT 1 FROM grades WHERE assignment_id = ?", (assignment_id,)
+        ).fetchone()
+        console.print(f"{name}  " + (
+            "Canvas already has these grades" if has_grades else
+            "no grades; import its scores and build them first"))
+        return
+    new = sum(change.old is None for change in changes)
+    replaced = [
+        change for change in changes
+        if change.grade_changed and change.old is not None]
+    posted = sum(change.comment is not None for change in changes)
+    deleted = sum(len(change.stale_comment_ids) for change in changes)
+    parts = [
+        f"{count} {label}" for count, label in (
+            (new, "new grade(s)"), (len(replaced), "changed grade(s)"),
+            (posted, "comment(s) to post"),
+            (deleted, "outdated comment(s) to delete"),
+        ) if count]
+    console.print(f"{name}  {', '.join(parts)}")
+
+    def show(grade):
+        return f"{grade:g}" if isinstance(grade, float) else str(grade)
+
+    for change in replaced:
+        console.print(
+            f"  {escape(change.name)}: {show(change.old)} -> {show(change.new)}")
+
+
+@app.command()
+def repl():
+    """
+    Open the course in an interactive Python session (IPython).
+
+    `cm` is the CourseManager. On leaving, you are asked whether to save
+    unless nothing changed.
+    """
+    cm = load_config(find_config()).open()
+    try:
+        start_repl(cm)
+        if cm.modified:
+            if not typer.confirm("Save the changes to the workbook?", default=True):
+                console.print("Not saved.")
+                return
+            cm.save()
+            console.print(f"[green]saved[/]  {escape(str(cm.path))}")
+        print_reminders(cm)
+    finally:
+        cm.close()
+
+
+def start_repl(cm: CourseManager):
+    """Run IPython with the course and everything commonly used with it."""
+    # imported here because this is slow
+    import IPython
+    from traitlets.config import Config
+
+    from . import models, scores
+
+    names = {
+        "cm": cm,
+        "db": cm.db_conn,
+        **{model.__name__: model for model in models.TABLE_NAMES},
+        **{function.__name__: function for function in (
+            scores.score_record, scores.question_score, scores.question_info)},
+    }
+    config = Config()
+    config.TerminalInteractiveShell.banner1 = (
+        f"Course in {cm.root}\n\n"
+        "  cm    the CourseManager, e.g. cm.get_rows(Student), cm.build_grades(),\n"
+        "        cm.canvas.diff_grades('hw1'), cm.save()\n"
+        "  db    its data as a sqlite3 connection, e.g.\n"
+        "        db.execute('SELECT * FROM grades').fetchall()\n\n"
+        f"Also defined: {', '.join(name for name in names if name not in ('cm', 'db'))}\n"
+        "Documentation: cm.build_grades?, help('courseutils')\n"
+        "Leave with exit or Ctrl-D; you can then save or discard changes.\n")
+    config.TerminalInteractiveShell.confirm_exit = False
+    IPython.start_ipython(argv=[], user_ns=names, config=config)
+
+
 @app.command()
 def status():
     """Show what still has to be dealt with. Changes nothing."""
@@ -212,8 +492,8 @@ def script(
         path = create_script(cm.root, assignment)
         console.print(f"[green]created[/]  {escape(str(path))}")
         console.print(
-            "Fill in build_records(), then run it with Python to store the "
-            "scores in the workbook.")
+            f"Fill in build_records(), then run `course import "
+            f"{escape(assignment)}` to store the scores in the workbook.")
 
 
 @app.command()
@@ -261,6 +541,26 @@ def migrate(
             console.print(f"- {escape(item)}")
 
 
+@app.command()
+def man():
+    """
+    Show the manual of all commands, files and sheets.
+
+    `man course` shows the same if courseutils is installed in a directory man
+    searches, such as an activated virtual environment.
+    """
+    from .manpage import render
+
+    program = shutil.which("man")
+    if program is None:
+        raise CourseUtilsError(
+            "the man program is not installed; use `course COMMAND --help`")
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "course.1"
+        path.write_text(render(), encoding="utf-8")
+        subprocess.run([program, str(path)])
+
+
 def changes_table(changes: "list[SyncChange]", time_zone: str | None) -> Table:
     """Describe changes to Canvas."""
     table = Table(box=None, pad_edge=False)
@@ -303,7 +603,10 @@ def changes_table(changes: "list[SyncChange]", time_zone: str | None) -> Table:
 def main():
     """Run the command line interface."""
     try:
-        app()
+        with warnings.catch_warnings():
+            # show the library's warnings without Python's source line
+            warnings.showwarning = lambda message, *_, **__: print_warning(message)
+            app()
     except CourseUtilsError as error:
         print_error(error)
         sys.exit(1)

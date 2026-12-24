@@ -10,9 +10,10 @@ contain afterwards.
 > saves when the block ends without an error and discards the changes if
 > it raises. The examples below call `cm.save()` after each step.
 
-> **Commands.** Setting up a course is done with the `course` command (steps
-> 0 to 2), and so are writing score scripts (step 5) and converting older
-> course data (`course migrate`, step 3). The rest is Python for now.
+> **Commands.** The `course` command covers the whole workflow, and works
+> anywhere inside the course directory. It saves the workbook itself. Each step
+> also shows the Python equivalent. For anything else, `course repl` opens the
+> course in IPython.
 
 ## 0. Create the course directory
 
@@ -39,11 +40,20 @@ Canvas (always `https://sit.instructure.com`) is only read, not changed:
   - `status` is `enrolled`, or `audit` for observer-only users;
   - if any user lacks an SIS id or email, setup stops and nothing is written.
 
-**Repeat it to update the roster.** Local students who are no longer on Canvas
-are set to `dropped`. The config file and everything else in the workbook are
-kept. Sections aren't added again, so you can remove one from the sheet
-(together with its students), or add one by hand: enter its exact Canvas name
-and leave `id` blank.
+### Updating the roster
+
+```sh
+course pull
+```
+
+Run it whenever enrollment changes. It lists what changed:
+
+- New students are added, and names, emails, statuses and sections updated.
+- Local students who are no longer on Canvas are set to `dropped`. Their data
+  is kept.
+- Sections aren't added, so you can remove one from the sheet (together with
+  its students). Canvas sections that aren't in the workbook are listed. To add
+  one, enter its exact Canvas name and leave `id` blank.
 
 **State:** `sections`, `lab_sections` and `students` are filled in.
 
@@ -205,6 +215,10 @@ course/
         └── 2_Problem_2.csv
 ```
 
+```sh
+course import hw0            # one or more assignments
+```
+
 ```python
 skipped = cm.gradescope.load_assignment_data("hw0")
 cm.save()
@@ -218,7 +232,7 @@ cm.save()
   - Missing submissions are kept with their status; grading treats them as 0.
 - **Students not on the roster:** their rows are skipped. A warning lists
   them, and `skipped` holds `{file, sid, name, email}` for each row.
-  Usually the fix is to update the roster (step 0) and import again.
+  Usually the fix is to update the roster (`course pull`) and import again.
 
 Re-importing is safe to repeat after regrades. `last_updated` only changes for
 students whose data did.
@@ -229,9 +243,13 @@ For any other source, or an assignment that isn't exactly one Gradescope
 assignment, write a script:
 
 ```sh
-course script hw1                 # writes scripts/scores_hw1.py
-python scripts/scores_hw1.py      # after filling it in; repeat as needed
+course script hw1     # writes scripts/scores_hw1.py
+course import hw1     # after filling it in; repeat as needed
 ```
+
+If an assignment has a script, `course import` always uses it instead of the
+Gradescope export. Running the script with Python does the same as `course
+import`, and shows more details if it fails.
 
 You fill in one function, `build_records()`. Where the scores come from and how
 they are calculated is up to you. The top of the script documents the whole
@@ -285,6 +303,10 @@ cm.save()
 
 ## 7. Build grades
 
+```sh
+course build
+```
+
 ```python
 cm.build_grades()
 cm.save()
@@ -333,7 +355,18 @@ for g in cm.get_rows(Grade):
     print(g.sid, g.assignment_id, g.score, g.excused, g.comments)
 ```
 
-## 8. Upload to Canvas
+## 8. Push grades to Canvas
+
+```sh
+course push                       # every assignment with changed grades
+course push hw0 quiz1             # only these
+course push quiz1 --no-comments
+```
+
+It shows the differences and asks first (`--yes` skips that): grades that
+replace another one are listed by student, new ones are counted. It refuses if
+the grades have to be built again. Without assignment IDs, those that aren't
+published yet are skipped.
 
 ```python
 cm.canvas.diff_grades("hw0")                            # preview, changes nothing
@@ -361,18 +394,58 @@ the workbook afterwards.
 
 ## Typical weekly loop
 
-Close the workbook first: opening the course refuses while Excel has it open.
+Close the workbook first: commands refuse while Excel has it open.
+
+```sh
+course pull                 # update the roster
+course import hw3 quiz3
+course build
+course push
+```
+
+Each command ends with a reminder of what comes next.
+
+## Interactive session
+
+```sh
+course repl
+```
+
+Opens the course in IPython, with `cm` (the `CourseManager`, policies
+registered), `db` (its data as a sqlite3 connection), and the row types of
+`courseutils.models`. On leaving, it asks whether to save if anything changed.
 
 ```python
-with load_config(find_config()).open() as cm:
-    cm.canvas.pull_students()
-    for aid in ("hw3", "quiz3"):
-        cm.gradescope.load_assignment_data(aid)
-    cm.build_grades()
-    for aid in ("hw3", "quiz3"):
-        cm.canvas.upload_grades(aid)
-# saved here, unless something above raised
+cm.add_operation("12345678", "quiz2", "drop", 5, {"reason": "medical"})
+cm.build_grades()
+cm.canvas.diff_grades("quiz2")
+db.execute("SELECT * FROM grades WHERE sid = '12345678'").fetchall()
 ```
+
+## Documentation
+
+```sh
+course man                              # the manual: commands, sheets, files
+course push --help                      # one command
+python -m pydoc courseutils             # the Python package: start here
+python -m pydoc courseutils.policy      # policies, and writing your own
+python -m pydoc courseutils.scores      # the format scores are imported in
+```
+
+- `man course` works too if courseutils is installed in an activated virtual
+  environment.
+- In `course repl` or a notebook, `cm.build_grades?` shows one function.
+- The examples in the Python documentation use a made-up course that you can
+  also experiment on, without Canvas:
+
+  ```python
+  from courseutils.example import example_course
+  cm = example_course()
+  ```
+
+When changing courseutils itself: the examples run with the tests, and the man
+page takes commands and options from their help texts. Run
+`python -m courseutils.manpage` after changing those; a test fails otherwise.
 
 ## Working in Excel
 

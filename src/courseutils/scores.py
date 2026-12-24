@@ -111,12 +111,16 @@ import sqlite3 as sql
 import warnings
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Callable, Iterable, Mapping
 
 from .db import round_real, savepoint
-from .errors import CourseDataError
+from .errors import CourseDataError, ScriptError
+from .userfile import errors_from, load_file
 from .workbook import (
     StudentIndex, check_lateness, check_question_names, format_timedelta)
+
+if TYPE_CHECKING:
+    from . import CourseManager
 
 STATUSES = ("Graded", "Ungraded", "Missing")
 SCRIPT_TEMPLATE_PATH = Path(__file__).parent / "scores_script.py.template"
@@ -401,6 +405,34 @@ def import_scores(
     return skipped
 
 
+def script_path(root: Path, assignment_id: str) -> Path:
+    """Return where the script with an assignment's scores belongs."""
+    return Path(root).resolve() / "scripts" / f"scores_{assignment_id}.py"
+
+
+def run_script(cm: "CourseManager", assignment_id: str) -> list[str]:
+    """
+    Store the scores returned by an assignment's script.
+
+    Calls its ``build_records``, and uses its ``QUESTIONS`` if it has any.
+    What the script does when run directly is not run.
+
+    :returns: students who are not in the roster, see :func:`import_scores`
+    :raises ScriptError: if the script fails
+    """
+    path = script_path(cm.root, assignment_id)
+    module = load_file(path, f"scores_{assignment_id}", ScriptError)
+    build_records = getattr(module, "build_records", None)
+    if not callable(build_records):
+        raise ScriptError(
+            f"{path} has no build_records function; run it directly instead")
+    with errors_from(path, ScriptError):
+        # it may be a generator, which runs while it is read
+        records = list(build_records(cm))
+    return import_scores(
+        cm.db_conn, assignment_id, records, getattr(module, "QUESTIONS", None))
+
+
 def create_script(root: Path, assignment_id: str) -> Path:
     """
     Write a script to fill in, which stores an assignment's scores.
@@ -414,7 +446,7 @@ def create_script(root: Path, assignment_id: str) -> Path:
     if not re.fullmatch(r"[\w .-]+", assignment_id):
         raise CourseDataError(
             f"assignment id {assignment_id!r} cannot be used in a file name")
-    path = Path(root) / "scripts" / f"scores_{assignment_id}.py"
+    path = script_path(root, assignment_id)
     text = SCRIPT_TEMPLATE_PATH.read_text(encoding="utf-8")
     text = text.replace("__IMPORT_FORMAT__", inspect.cleandoc(__doc__))
     text = text.replace("__ASSIGNMENT_ID__", assignment_id)

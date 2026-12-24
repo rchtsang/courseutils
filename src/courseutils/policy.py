@@ -1,3 +1,54 @@
+"""
+Grading policies: rules that turn imported scores into grades.
+
+A policy is registered with a priority, usually by ``configure_policies`` in the
+course's config file. Each time grades are built, policies are applied from the
+lowest priority to the highest, each seeing the scores as the ones before left
+them. Priorities and ids must be unique.
+
+>>> from math import ceil
+>>> from datetime import timedelta
+>>> from courseutils.example import example_course
+>>> from courseutils.models import Grade
+>>> cm = example_course()
+>>> _ = cm.import_assignment("hw1")      # 1002 submitted 26 hours late
+>>> cm.register_policies([
+...     SlipDaysPolicy(
+...         cm, id="slip-days", priority=10, allowance=timedelta(hours=12),
+...         assignment_types=["homework"]),
+...     LatePenaltyPolicy(
+...         cm, id="late-penalty", priority=20,
+...         # 10 points for every started day
+...         penalty=lambda score, late: score - 10 * ceil(late / timedelta(days=1)),
+...         assignment_types=["homework"]),
+... ])
+>>> cm.build_grades()
+>>> grade = next(g for g in cm.get_rows(Grade)
+...              if (g.sid, g.assignment_id) == ("1002", "hw1"))
+>>> grade.score
+70.0
+>>> print(grade.comments)
+Q1 (Setup): 30/40
+Q2 (Proof): 50/60
+  missing units
+Slip days used: 12:00:00
+Late penalty: 80 -> 70 points
+
+Most policies can be limited with ``assignment_ids``, ``assignment_types`` and
+``student_ids``. A grade has to satisfy all that are given.
+
+=========================  ==================================================
+:class:`DropPolicy`        excuse students from assignments
+:class:`ExtensionPolicy`   forgive some lateness for given students
+:class:`SlipDaysPolicy`    forgive lateness until an allowance is used up
+:class:`LatePenaltyPolicy` reduce the score for lateness that is left
+:class:`AdjustmentPolicy`  add points or a percentage, e.g. a curve
+:class:`ClobberPolicy`     replace quiz scores by a better exam percentage
+=========================  ==================================================
+
+To write your own, see :class:`Policy`.
+"""
+
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass
@@ -80,6 +131,9 @@ def parse_timedelta(value: str) -> timedelta:
     """Parse Gradescope and Python ``timedelta`` string representations.
 
     An empty string (e.g. a missing submission) is zero lateness.
+
+    >>> parse_timedelta("26:00:00")
+    datetime.timedelta(days=1, seconds=7200)
     """
     if not value.strip():
         return timedelta()
@@ -99,7 +153,14 @@ def parse_timedelta(value: str) -> timedelta:
 
 @dataclass(frozen=True)
 class Adjustment:
-    """A fixed-point or current-score percent adjustment to a grade value."""
+    """
+    A fixed-point or current-score percent adjustment to a grade value.
+
+    >>> 80 + Adjustment(points=5)
+    85
+    >>> 80 + Adjustment(percent=-10)
+    72.0
+    """
 
     points: float | None = None
     percent: float | None = None
@@ -143,7 +204,41 @@ class Adjustment:
 
 
 class Policy(ABC):
-    """Generate and resolve one ordered type of grade operation."""
+    """
+    Generate and resolve one ordered type of grade operation.
+
+    To write your own policy, choose a ``type`` and implement two methods.
+    ``generate_operations`` says which grades it applies to, and ``apply``
+    returns the new state of one of them:
+
+    >>> class MinimumPolicy(Policy):
+    ...     type = "minimum"
+    ...
+    ...     def generate_operations(self):
+    ...         for submission in self.submissions():   # those in its scope
+    ...             yield Operation(
+    ...                 submission.sid, submission.assignment_id, {"score": 50})
+    ...
+    ...     def apply(self, context, grade, parameters):
+    ...         if grade.score is None or grade.score >= parameters["score"]:
+    ...             return grade
+    ...         return grade._replace(
+    ...             score=parameters["score"],
+    ...             comments=grade.comments + ("Raised to the minimum",))
+
+    >>> from courseutils.example import example_course
+    >>> from courseutils.models import Grade
+    >>> cm = example_course()
+    >>> _ = cm.import_assignment("hw1")
+    >>> cm.register_policies([
+    ...     MinimumPolicy(cm, id="minimum", priority=40, assignment_ids=["hw1"])])
+    >>> cm.build_grades()
+    >>> {g.sid: g.score for g in cm.get_rows(Grade) if g.assignment_id == "hw1"}
+    {'1001': 90.0, '1002': 80.0, '1003': 50.0}
+
+    The parameters are stored in the workbook as JSON. ``context`` is a
+    :class:`GradeContext` and ``grade`` a :class:`GradeState`.
+    """
 
     type: str
 
@@ -207,7 +302,25 @@ class Policy(ABC):
 
 
 class LatePenaltyPolicy(Policy):
-    """Apply a point deduction for unwaived late submission time."""
+    """
+    Apply a point deduction for unwaived late submission time.
+
+    ``penalty`` gets the score and the lateness not forgiven by policies before
+    it, and returns the new score.
+
+    >>> from math import ceil
+    >>> from courseutils.example import example_course
+    >>> from courseutils.models import Grade
+    >>> cm = example_course()
+    >>> _ = cm.import_assignment("hw1")      # 1002 submitted 26 hours late
+    >>> def penalty(score, lateness):
+    ...     return score - 10 * ceil(lateness / timedelta(days=1))
+    >>> cm.register_policies([
+    ...     LatePenaltyPolicy(cm, id="late", priority=20, penalty=penalty)])
+    >>> cm.build_grades()
+    >>> {g.sid: g.score for g in cm.get_rows(Grade) if g.assignment_id == "hw1"}
+    {'1001': 90.0, '1002': 60.0, '1003': 0.0}
+    """
 
     type = "late_penalty"
 
@@ -267,7 +380,27 @@ class LatePenaltyPolicy(Policy):
 
 
 class SlipDaysPolicy(Policy):
-    """Allocate a student's finite slip-day allowance across late submissions."""
+    """
+    Allocate a student's finite slip-day allowance across late submissions.
+
+    The earliest submissions use it first. This only forgives lateness: it needs
+    a :class:`LatePenaltyPolicy` with a higher priority to have an effect.
+
+    >>> from courseutils.example import example_course
+    >>> from courseutils.models import Grade
+    >>> cm = example_course()
+    >>> _ = cm.import_assignment("hw1")      # 1002 submitted 26 hours late
+    >>> cm.register_policies([
+    ...     SlipDaysPolicy(
+    ...         cm, id="slip-days", priority=10, allowance=timedelta(days=3)),
+    ...     LatePenaltyPolicy(
+    ...         cm, id="late", priority=20,
+    ...         penalty=lambda score, lateness: 0 if lateness else score),
+    ... ])
+    >>> cm.build_grades()
+    >>> {g.sid: g.score for g in cm.get_rows(Grade) if g.assignment_id == "hw1"}
+    {'1001': 90.0, '1002': 80.0, '1003': 0.0}
+    """
 
     type = "slip_days"
 
@@ -332,7 +465,27 @@ class SlipDaysPolicy(Policy):
 
 
 class ExtensionPolicy(Policy):
-    """Grant additional lateness forgiveness to a policy's target scope."""
+    """
+    Grant additional lateness forgiveness to a policy's target scope.
+
+    Like slip days, it needs a :class:`LatePenaltyPolicy` with a higher priority.
+
+    >>> from courseutils.example import example_course
+    >>> from courseutils.models import Grade
+    >>> cm = example_course()
+    >>> _ = cm.import_assignment("hw1")      # 1002 submitted 26 hours late
+    >>> cm.register_policies([
+    ...     ExtensionPolicy(
+    ...         cm, id="extensions", priority=8, extension=timedelta(days=2),
+    ...         student_ids=["1002"], assignment_ids=["hw1"]),
+    ...     LatePenaltyPolicy(
+    ...         cm, id="late", priority=20,
+    ...         penalty=lambda score, lateness: 0 if lateness else score),
+    ... ])
+    >>> cm.build_grades()
+    >>> {g.sid: g.score for g in cm.get_rows(Grade) if g.assignment_id == "hw1"}
+    {'1001': 90.0, '1002': 80.0, '1003': 0.0}
+    """
 
     type = "extension"
 
@@ -378,7 +531,20 @@ class ExtensionPolicy(Policy):
 
 
 class AdjustmentPolicy(Policy):
-    """Add a fixed point adjustment to a policy's target scope."""
+    """
+    Add a fixed point adjustment to a policy's target scope.
+
+    >>> from courseutils.example import example_course
+    >>> from courseutils.models import Grade
+    >>> cm = example_course()
+    >>> cm.register_policies([
+    ...     AdjustmentPolicy(
+    ...         cm, id="curve", priority=30, adjustment=Adjustment(points=2),
+    ...         reason="curve", assignment_ids=["midterm"])])
+    >>> cm.build_grades()
+    >>> {g.sid: g.score for g in cm.get_rows(Grade) if g.assignment_id == "midterm"}
+    {'1001': 47.0, '1002': 42.0, '1003': 50.0}
+    """
 
     type = "score_adjustment"
 
@@ -452,6 +618,17 @@ class DropPolicy(Policy):
     excused, which removes it from the Canvas grade calculation.
     :class:`ClobberPolicy` never clobbers an excused grade or uses an
     excused exam.
+
+    >>> from courseutils.example import example_course
+    >>> from courseutils.models import Grade
+    >>> cm = example_course()
+    >>> cm.register_policies([
+    ...     DropPolicy(
+    ...         cm, id="medical", priority=5, reason="medical",
+    ...         student_ids=["1003"], assignment_ids=["quiz1"])])
+    >>> cm.build_grades()
+    >>> [(g.sid, g.assignment_id) for g in cm.get_rows(Grade) if g.excused]
+    [('1003', 'quiz1')]
     """
 
     type = "drop"
@@ -517,6 +694,16 @@ class ClobberPolicy(Policy):
     An ungraded (NULL) quiz score counts as 0, so it is always replaced
     when a covering exam can be used. Excused (dropped) quizzes are never
     clobbered, and excused or ungraded exams are never used.
+
+    >>> from courseutils.example import example_course
+    >>> from courseutils.models import Grade
+    >>> cm = example_course()
+    >>> cm.register_policies([
+    ...     ClobberPolicy(
+    ...         cm, id="clobbers", priority=50, clobbers={"midterm": ["quiz1"]})])
+    >>> cm.build_grades()
+    >>> {g.sid: g.score for g in cm.get_rows(Grade) if g.assignment_id == "quiz1"}
+    {'1001': 9.0, '1002': 8.0, '1003': 9.6}
     """
 
     type = "clobber"

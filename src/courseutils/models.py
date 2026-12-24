@@ -1,3 +1,18 @@
+"""
+The rows of the course database, as returned by ``cm.get_rows()``.
+
+>>> from courseutils.example import example_course
+>>> cm = example_course()
+>>> cm.get_rows(Submission)[0].total_score
+9.0
+>>> Submission._fields            # doctest: +NORMALIZE_WHITESPACE
+('sid', 'assignment_id', 'total_score', 'status', 'submission_time',
+ 'lateness', 'last_updated')
+
+They are copies: changing one does not change the course. A ``sid`` is a
+:class:`Student`'s id, and an ``assignment_id`` is an :class:`Assignment`'s.
+"""
+
 from typing import Mapping, NamedTuple
 
 

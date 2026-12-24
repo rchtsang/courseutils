@@ -1,8 +1,13 @@
 """
 Scores of __ASSIGNMENT_ID__.
 
-Fill in build_records(), then run this script to store the scores in the
-workbook. Close the workbook first. It can be run again at any time:
+Fill in build_records(), then store the scores in the workbook. Close the
+workbook first. This can be repeated at any time:
+
+    course import __ASSIGNMENT_ID__
+
+That calls build_records(). Running this file with Python does the same, and
+shows more details if it fails:
 
     python scripts/scores___ASSIGNMENT_ID__.py
 

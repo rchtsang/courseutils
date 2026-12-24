@@ -10,6 +10,7 @@ requires-python = ">=3.14"
 dependencies = [
     "canvasapi>=3.6.0",
     "defusedxml>=0.7.1",
+    "ipython>=9.19.1",
     "openpyxl>=3.1.5",
     "rich>=15.0.0",
     "typer>=0.29.5",
@@ -23,7 +24,13 @@ dev = [
     "pytest>=8",
 ]
 
+[tool.uv.build-backend.data]
+# share/man/man1/course.1, written by `python -m courseutils.manpage`
+data = "data"
+
 [tool.uv]
+# also reinstall, with `uv sync`, when the man page changed
+cache-keys = [{ file = "pyproject.toml" }, { file = "data/**/*" }]
 # Security floors for transitive dependencies (via canvasapi -> requests):
 # - certifi 2026.10.19+: drops the compromised eMudhra emSign roots
 #   (unaffected emSign roots restored)
