@@ -8,11 +8,13 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 import canvasapi
-from canvasapi.exceptions import ResourceDoesNotExist
+from canvasapi.exceptions import (
+    CanvasException, InvalidAccessToken, ResourceDoesNotExist)
 
+from .checks import check_weights
 from .db import round_real, savepoint, update_table
-from .errors import CanvasError, CanvasTimeoutError, CourseDataError
-from .models import LabSection, Section
+from .errors import (
+    CanvasError, CanvasTimeoutError, CourseDataError, EmptyRosterError)
 
 STEVENS_SECTION_PTRN = re.compile(
     r"(?P<year>\d{4})"
@@ -73,6 +75,20 @@ class SyncChange:
     action: str
     # Canvas field -> (value on Canvas, new value)
     fields: dict[str, tuple[object, object]]
+
+
+@dataclass(frozen=True)
+class AssignmentStatus:
+    """How Canvas differs from the assignments in the workbook."""
+
+    # whether Canvas weights grades by assignment group
+    weighted: bool
+    # what CanvasManager.sync_assignments would do
+    changes: list[SyncChange]
+    # ids of linked assignments that students cannot see
+    unpublished: list[str]
+    # weights of Canvas assignment groups that are not in the workbook
+    other_weights: dict[str, float]
 
 
 def _submission_grade(submission) -> float | str | None:
@@ -161,7 +177,8 @@ class CanvasManager:
         """
         Connect to a Canvas course, without changing it.
 
-        :raises CanvasError: if no access token is set
+        :raises CanvasError: if no access token is set, or the course cannot
+            be opened with it
         """
         token = self.CANVAS_TOKEN or os.environ.get("CANVAS_TOKEN")
         if not token:
@@ -171,7 +188,17 @@ class CanvasManager:
             )
         self.db_conn = db_conn
         self.canvasapi = canvasapi.Canvas(self.CANVAS_BASE, token)
-        self.course = self.canvasapi.get_course(course_id)
+        try:
+            self.course = self.canvasapi.get_course(course_id)
+        except InvalidAccessToken as error:
+            raise CanvasError(
+                "Canvas rejected the access token in CANVAS_TOKEN; it may have "
+                "expired") from error
+        except ResourceDoesNotExist as error:
+            raise CanvasError(f"no Canvas course has id {course_id}") from error
+        except CanvasException as error:
+            raise CanvasError(
+                f"cannot open Canvas course {course_id}: {error}") from error
 
     def fetch_student_groups(self) -> dict:
         """
@@ -211,20 +238,15 @@ class CanvasManager:
         students = { u.id: u for u in students }
 
         if not students:
-            raise CanvasError("canvas returned no students")
+            raise EmptyRosterError("canvas returned no students")
 
         # prevent pulling students from invalid sections
-        lec_sections = [
-            Section(**dict(row)) for row in self.db_conn.execute(
-                "SELECT * FROM sections").fetchall()
-        ]
-        lab_sections = [
-            LabSection(**dict(row)) for row in self.db_conn.execute(
-                "SELECT * FROM lab_sections").fetchall()
-        ]
-        db_sections = {}
-        db_sections.update({ s.id: s for s in lec_sections })
-        db_sections.update({ s.id: s for s in lab_sections })
+        db_sections = {
+            row['id']: key
+            for table, key in (
+                ('sections', 'section_id'), ('lab_sections', 'lab_section_id'))
+            for row in self.db_conn.execute(f"SELECT id FROM {table}")
+        }
 
         if not db_sections:
             raise CourseDataError(
@@ -280,20 +302,13 @@ class CanvasManager:
             )
 
         for sec in canvas_sections.values():
-            if not (m := STEVENS_SECTION_PTRN.search(sec.name)):
-                raise CourseDataError(
-                    f"canvas section name not recognized: {sec.name!r} "
-                    "(expected e.g. '2026F CPE 487-A')"
-                )
-            section_name = m.group('sec')
-            key = "lab_section_id" if "L" in section_name else "section_id"
-
+            key = db_sections[sec.id]
             for student in (getattr(sec, 'students', None) or []):
                 if student['id'] in student_data:
                     student_data[student['id']][key] = sec.id
 
         if not student_data:
-            raise CanvasError(
+            raise EmptyRosterError(
                 "no canvas students are in the sections defined locally")
 
         with savepoint(self.db_conn, "pull_students"):
@@ -519,6 +534,9 @@ class CanvasManager:
         changes, earlier comments with that footer are deleted before the
         new one is posted; all other comments are left alone.
 
+        The uploaded grades are recorded in the "uploaded_grades" table, so
+        the workbook should be saved afterwards.
+
         :param      assignment_id:      the assignment id
         :type       assignment_id:      str
         :param      include_comments:   also update grade comments; False
@@ -545,6 +563,7 @@ class CanvasManager:
             if change.grade_changed or change.comment
         }
         if not grade_data:
+            self._record_upload(assignment_id)
             return changes
 
         progress = assignment.submissions_bulk_update(grade_data=grade_data)
@@ -568,7 +587,24 @@ class CanvasManager:
             sleep(1)
             progress = progress.query()
 
+        self._record_upload(assignment_id)
         return changes
+
+    def _record_upload(self, assignment_id: str):
+        """Remember the grades Canvas now has, see checks.pending_uploads."""
+        with savepoint(self.db_conn, "record_upload"):
+            self.db_conn.execute(
+                "DELETE FROM uploaded_grades WHERE assignment_id = ?",
+                (assignment_id,))
+            self.db_conn.execute("""
+                INSERT INTO uploaded_grades
+                  (sid, assignment_id, score, comments, excused)
+                SELECT g.sid, g.assignment_id, g.score, g.comments, g.excused
+                FROM grades g
+                JOIN students s ON s.sid = g.sid
+                WHERE g.assignment_id = ? AND s.status = 'enrolled'
+                  AND (g.score IS NOT NULL OR g.excused)
+            """, (assignment_id,))
 
     def _delete_comment(self, assignment, user_id: int, comment_id: int):
         """Delete a submission comment (canvasapi has no method for this)."""
@@ -581,6 +617,11 @@ class CanvasManager:
         except ResourceDoesNotExist:
             pass  # already deleted
 
+    @property
+    def weights_enabled(self) -> bool:
+        """Whether Canvas weights the final grade by assignment group."""
+        return bool(getattr(self.course, 'apply_assignment_group_weights', False))
+
     def enable_assignment_group_weights(self) -> bool:
         """
         Make Canvas weight the final grade by assignment group
@@ -589,10 +630,51 @@ class CanvasManager:
 
         :returns:   whether the setting had to be changed
         """
-        if getattr(self.course, 'apply_assignment_group_weights', False):
+        if self.weights_enabled:
             return False
         self.course.update(course={'apply_assignment_group_weights': True})
         return True
+
+    def pull_sections(self) -> list[str]:
+        """
+        Fill in the sections and lab_sections tables from Canvas
+
+        Sections named like "2026F CPE 487-A" are added, as a lab section if
+        the part after the dash contains an L. Canvas sections with other
+        names are skipped, unless there are no others: then all are added as
+        lecture sections.
+
+        If any section is defined already, none are added, so sections can
+        be removed from or added to the workbook by hand. Only their ids are
+        looked up, see :meth:`sync_sections`.
+
+        :returns:   names of the sections that were skipped
+        """
+        if self.db_conn.execute("""
+            SELECT 1 FROM sections UNION ALL SELECT 1 FROM lab_sections
+        """).fetchone():
+            self.sync_sections()
+            return []
+
+        sections = sorted(self.course.get_sections(), key=lambda s: s.name)
+        matches = {
+            section.id: STEVENS_SECTION_PTRN.search(section.name)
+            for section in sections
+        }
+        skipped = []
+        with savepoint(self.db_conn, "pull_sections"):
+            for section in sections:
+                match = matches[section.id]
+                if match is None and any(matches.values()):
+                    skipped.append(section.name)
+                    continue
+                lab = match is not None and "L" in match.group('sec')
+                self._store_local("section", section.name, f"""
+                    INSERT INTO {'lab_sections' if lab else 'sections'}
+                      (id, name, time, location)
+                    VALUES (?, ?, '', '')
+                """, (section.id, section.name))
+        return skipped
 
     def sync_sections(self) -> list[str]:
         """
@@ -634,38 +716,69 @@ class CanvasManager:
         Make Canvas match the assignment_groups and assignments tables
 
         Current Canvas data is fetched first and only differences are sent,
-        so this is safe to repeat, e.g. after a failure partway. Groups are
-        added to the table for assignment types that have none. See
+        so this is safe to repeat, e.g. after a failure partway. See
         :meth:`sync_assignment_group` and :meth:`sync_assignment`.
 
         :param      dry_run:    only return the changes, without making them
         :returns:   the changes; empty if canvas was up to date
+        :raises CourseDataError: if the group weights do not add up to 100;
+            nothing is changed then
         """
+        check_weights(self.db_conn)
+        return self._sync_all(
+            self._remote_groups(), self._remote_assignments(), dry_run)
+
+    def _sync_all(
+        self, groups: dict, assignments: dict, dry_run: bool,
+    ) -> list[SyncChange]:
+        changes = []
+        group_ids = {}
+        for row in self.db_conn.execute(
+            "SELECT type FROM assignment_groups ORDER BY rowid"
+        ).fetchall():
+            group, change = self._sync_group(row['type'], groups, dry_run)
+            changes.append(change)
+            # in a dry run, a group that does not exist yet has no id
+            group_ids[row['type']] = "new" if group is None else group.id
+        for row in self.db_conn.execute(
+            "SELECT id, type FROM assignments ORDER BY rowid"
+        ).fetchall():
+            changes.append(self._sync_assignment(
+                row['id'], assignments, dry_run,
+                assignment_group_id=group_ids[row['type']])[1])
+        return [change for change in changes if change is not None]
+
+    def check_assignments(self) -> AssignmentStatus:
+        """
+        Compare assignments and their groups with Canvas, changing nothing
+
+        :raises CourseDataError: if the group weights do not add up to 100
+        """
+        check_weights(self.db_conn)
         groups = self._remote_groups()
         assignments = self._remote_assignments()
-        missing = self.db_conn.execute("""
-            SELECT DISTINCT type FROM assignments
-            WHERE type NOT IN (SELECT type FROM assignment_groups)
-        """).fetchall()
-        self.db_conn.executemany(
-            "INSERT INTO assignment_groups (type) VALUES (?)", missing)
-        try:
-            changes = [
-                self._sync_group(row['type'], groups, dry_run)[1]
-                for row in self.db_conn.execute(
-                    "SELECT type FROM assignment_groups ORDER BY rowid"
-                ).fetchall()
-            ]
-        finally:
-            if dry_run:
-                self.db_conn.executemany(
-                    "DELETE FROM assignment_groups WHERE type = ?", missing)
-        for row in self.db_conn.execute(
-            "SELECT id FROM assignments ORDER BY rowid"
-        ).fetchall():
-            changes.append(
-                self._sync_assignment(row['id'], assignments, dry_run)[1])
-        return [change for change in changes if change is not None]
+        changes = self._sync_all(groups, assignments, dry_run=True)
+        types = {row['type'] for row in self.db_conn.execute(
+            "SELECT type FROM assignment_groups")}
+        linked = {row['canvas_id'] for row in self.db_conn.execute(
+            "SELECT canvas_id FROM assignment_groups")}
+        return AssignmentStatus(
+            weighted=self.weights_enabled,
+            changes=changes,
+            unpublished=[
+                row['id'] for row in self.db_conn.execute("""
+                    SELECT id, canvas_id FROM assignments
+                    WHERE canvas_id IS NOT NULL ORDER BY rowid
+                """)
+                if not getattr(assignments[row['canvas_id']], 'published', True)
+            ],
+            other_weights={
+                group.name: group.group_weight for group in groups.values()
+                if group.id not in linked
+                and group.name not in {type.title() for type in types}
+                and getattr(group, 'group_weight', None)
+            },
+        )
 
     def sync_assignment_group(
         self, type: str, dry_run: bool = False,
@@ -690,8 +803,8 @@ class CanvasManager:
 
         An assignment not linked to Canvas yet (it has no ``canvas_id``) is
         linked to the Canvas assignment whose title is exactly its id, or
-        created with that title. Once linked, it may be renamed on Canvas:
-        titles are never changed.
+        created with that title, unpublished. Once linked, it may be renamed
+        and published on Canvas: neither is ever changed.
 
         Blank columns leave the Canvas value as it is. ``due_at`` and
         ``lock_at`` are in the course's time zone unless they have a UTC
@@ -742,7 +855,8 @@ class CanvasManager:
         """
         Create a new assignment in the database and sync it to canvas
 
-        The title on Canvas is the id, see :meth:`sync_assignment`.
+        The title on Canvas is the id, and it is not published unless
+        ``published=True`` is given. See :meth:`sync_assignment`.
 
         :param      id:             local db assignment id
         :type       id:             str
@@ -826,7 +940,7 @@ class CanvasManager:
             fields[name] = _canvas_time(name, fields[name], time_zone)
         return self._sync_object(
             "assignment", id, row['canvas_id'], remote, fields,
-            new_fields={'name': id},
+            new_fields={'name': id, 'published': False},
             create=lambda fields: self.course.create_assignment(assignment=fields),
             edit=lambda assignment, fields: assignment.edit(assignment=fields),
             update="UPDATE assignments SET canvas_id = ? WHERE id = ?",

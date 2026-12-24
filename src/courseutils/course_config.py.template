@@ -1,0 +1,151 @@
+"""Course configuration for __COURSE_NAME__
+
+courseutils runs this file every time it opens the course, whichever command
+is used and from whichever directory inside the course. It is ordinary
+Python: values may be computed, read from other files, or imported from
+modules next to this file. Anything defined here that is not described below
+is ignored by courseutils, so helper functions and constants are fine.
+
+What belongs where:
+
+- This file: which course it is, where its files are, and grading policies.
+- The workbook: everything else, i.e. sections, students, assignments, due
+  dates, weights, and one-off decisions such as dropping a student's quiz.
+- The CANVAS_TOKEN environment variable: the Canvas access token. Keep it out
+  of this file, so the file can be shared or committed. Create one on Canvas
+  under Account > Settings > New Access Token.
+"""
+
+from datetime import timedelta
+
+from courseutils.policy import (
+    Adjustment,
+    AdjustmentPolicy,
+    ClobberPolicy,
+    DropPolicy,
+    ExtensionPolicy,
+    LatePenaltyPolicy,
+    SlipDaysPolicy,
+)
+
+# ---------------------------------------------------------------------------
+# Course and files
+# ---------------------------------------------------------------------------
+
+# The number in the course's Canvas URL: .../courses/<CANVAS_ID>
+# Every command reads and changes this course, so do not reuse this file for
+# another term: run `course setup` again in a new directory instead.
+CANVAS_ID = __CANVAS_ID__
+
+# The course workbook. Relative paths are relative to this file; absolute
+# paths and "~" work too. Next to it, courseutils creates
+#   data.xlsx.bak      the version before the last save
+#   data.xlsx.unsaved  only if the workbook could not be saved
+WORKBOOK = "data.xlsx"
+
+# Directory holding Gradescope exports. For an assignment with id hw1:
+#   exports/scores-hw1.csv     "Download Grades" as CSV
+#   exports/evaluations-hw1/   "Export Evaluations", unzipped
+EXPORTS = "exports"
+
+
+# ---------------------------------------------------------------------------
+# Grading policies
+# ---------------------------------------------------------------------------
+
+def late_penalty(score: float, lateness: timedelta) -> float:
+    """
+    Return the score after a late penalty: 20% of it per day, at most 50%.
+
+    Used by the LatePenaltyPolicy example below. ``lateness`` is what is left
+    after slip days and extensions. Fractions of a day count; round up with
+    math.ceil(lateness / timedelta(days=1)) for whole days.
+    """
+    days = lateness / timedelta(days=1)
+    return score * (1 - min(0.2 * days, 0.5))
+
+
+def configure_policies(cm):
+    """
+    Register the policies that turn imported scores into final grades.
+
+    ``cm`` is the CourseManager with the workbook loaded, so policies may
+    depend on the data, e.g. cm.get_rows(courseutils.models.Assignment).
+
+    Every policy takes:
+
+    id        A name of your choice, unique in this course. It is shown in
+              the workbook's grade_operations sheet.
+    priority  When it is applied: lower numbers first. Must be unique. Each
+              policy sees the scores as the ones before it left them, so slip
+              days (10) must come before the late penalty (20).
+
+    and most can be limited to some grades. Leaving one of these out means no
+    limit, and a grade has to satisfy all that are given:
+
+    assignment_types=("homework", "lab")   types in the assignments sheet
+    assignment_ids=("hw1", "hw2")          ids in the assignments sheet
+    student_ids=("12345678",)              sids in the students sheet
+
+    Policies are applied from scratch each time grades are built, so changing
+    one here also changes grades that were built before. Only DropPolicy is
+    active below; remove the "#" to use the others.
+    """
+    cm.register_policies([
+        # DropPolicy: excuse grades, so they do not count on Canvas. As
+        # written, it handles drops recorded for individual students with
+        #   cm.add_operation("12345678", "quiz2", "drop", 5,
+        #                    {"reason": "medical"})
+        # To list them here instead, give both student_ids and assignment_ids,
+        # and optionally a reason. Every student listed is then excused from
+        # every assignment listed.
+        DropPolicy(cm, id="drops", priority=5),
+
+        # ExtensionPolicy: forgive up to `extension` of lateness for some
+        # students. SlipDaysPolicy does not take this into account: it still
+        # spends slip days on all of the lateness.
+        # ExtensionPolicy(
+        #     cm, id="hw1-extensions", priority=8,
+        #     extension=timedelta(days=2),
+        #     student_ids=("12345678",),
+        #     assignment_ids=("hw1",),
+        # ),
+
+        # SlipDaysPolicy: forgive late work until each student has used up
+        # `allowance`, shared by all the assignments it covers.
+        # SlipDaysPolicy(
+        #     cm, id="homework-slip-days", priority=10,
+        #     allowance=timedelta(days=3),
+        #     assignment_types=("homework",),
+        # ),
+
+        # LatePenaltyPolicy: reduce the score for lateness not forgiven by
+        # the policies above. `penalty` is a function like late_penalty.
+        # LatePenaltyPolicy(
+        #     cm, id="homework-late-penalty", priority=20,
+        #     penalty=late_penalty,
+        #     assignment_types=("homework",),
+        # ),
+
+        # AdjustmentPolicy: change every score it covers, e.g. to curve an
+        # exam. Use Adjustment(points=5) to add points, Adjustment(percent=5)
+        # to raise scores by 5%, or negative numbers to lower them. The
+        # reason is shown to students in the grade comment.
+        # AdjustmentPolicy(
+        #     cm, id="midterm-curve", priority=30,
+        #     adjustment=Adjustment(points=5),
+        #     reason="curve",
+        #     assignment_ids=("midterm",),
+        # ),
+
+        # ClobberPolicy: replace a quiz score with the percentage of an exam
+        # covering the same material, if that is higher. Lists the quizzes
+        # each exam covers; with several exams, the best one counts.
+        # ClobberPolicy(
+        #     cm, id="quiz-clobbers", priority=50,
+        #     clobbers={
+        #         "midterm": ["quiz1", "quiz2"],
+        #         "final": ["quiz1", "quiz2", "quiz3"],
+        #     },
+        # ),
+    ])

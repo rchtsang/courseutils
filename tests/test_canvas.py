@@ -311,7 +311,8 @@ class SyncAssignmentTests(unittest.TestCase):
     def setUp(self):
         self.db_conn = create_db()
         self.db_conn.executescript("""
-            INSERT INTO assignment_groups (type, weight) VALUES ('homework', 20);
+            INSERT INTO assignment_groups (type, weight) VALUES
+              ('homework', 60), ('quiz', 40);
             INSERT INTO assignments (id, type, title, max_points, due_at, lock_at)
             VALUES
               ('hw1', 'homework', 'Homework 1', 100, '2026-09-23 23:59:59',
@@ -336,15 +337,16 @@ class SyncAssignmentTests(unittest.TestCase):
 
         self.assertEqual([(c.action, c.kind, c.id) for c in changes], [
             ('create', 'assignment group', 'homework'),
-            ('create', 'assignment group', 'quiz'),  # it had no row
+            ('create', 'assignment group', 'quiz'),
             ('create', 'assignment', 'hw1'),
             ('create', 'assignment', 'quiz1'),
         ])
         self.assertEqual(self.server.writes, [
-            ('POST', 'assignment_groups', {'name': 'Homework', 'group_weight': 20.0}),
-            ('POST', 'assignment_groups', {'name': 'Quiz'}),
+            ('POST', 'assignment_groups', {'name': 'Homework', 'group_weight': 60.0}),
+            ('POST', 'assignment_groups', {'name': 'Quiz', 'group_weight': 40.0}),
             ('POST', 'assignments', {
                 'name': 'hw1',
+                'published': False,
                 'points_possible': 100.0,
                 # course time, sent as UTC
                 'due_at': '2026-09-24T03:59:59Z',
@@ -353,7 +355,7 @@ class SyncAssignmentTests(unittest.TestCase):
                 'assignment_group_id': 100,
             }),
             ('POST', 'assignments', {
-                'name': 'quiz1', 'points_possible': 10.0,
+                'name': 'quiz1', 'published': False, 'points_possible': 10.0,
                 'assignment_group_id': 101}),
         ])
         self.assertEqual(self.ids(), {'hw1': 100, 'quiz1': 101})
@@ -372,16 +374,13 @@ class SyncAssignmentTests(unittest.TestCase):
             ('PUT', 'assignments', {'points_possible': 90.0})])
 
     def test_dry_run_changes_nothing(self):
-        # a row entered without a weight must survive too
-        self.db_conn.execute("INSERT INTO assignment_groups (type) VALUES ('lab')")
-
         changes = self.canvas.sync_assignments(dry_run=True)
 
-        self.assertEqual(len(changes), 5)
+        self.assertEqual(len(changes), 4)
         self.assertEqual(self.server.writes, [])
         self.assertEqual(self.ids(), {'hw1': None, 'quiz1': None})
         self.assertEqual(
-            self.ids('assignment_groups', 'type'), {'homework': None, 'lab': None})
+            self.ids('assignment_groups', 'type'), {'homework': None, 'quiz': None})
 
     def test_rerun_links_what_a_failed_run_created(self):
         self.server.fail_on = 'quiz1'
@@ -423,7 +422,7 @@ class SyncAssignmentTests(unittest.TestCase):
         self.canvas.create_assignment(
             'hw2', 'Homework 2', 'homework', 50, due_at=datetime(2026, 10, 7, 12))
         self.assertEqual(self.server.writes, [('POST', 'assignments', {
-            'name': 'hw2', 'points_possible': 50.0,
+            'name': 'hw2', 'published': False, 'points_possible': 50.0,
             'due_at': '2026-10-07T16:00:00Z'})])
 
         self.server.fail_on = 'hw3'

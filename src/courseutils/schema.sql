@@ -113,6 +113,25 @@ CREATE TABLE IF NOT EXISTS grades (
     ON DELETE CASCADE
 );
 
+-- grades as they were when last uploaded to canvas, to notice later changes
+CREATE TABLE IF NOT EXISTS uploaded_grades (
+  sid TEXT NOT NULL,
+  assignment_id TEXT NOT NULL,
+  score REAL,
+  comments TEXT,
+  excused INTEGER NOT NULL DEFAULT 0 CHECK (excused IN (0, 1)),
+
+  PRIMARY KEY (sid, assignment_id),
+
+  FOREIGN KEY (sid) REFERENCES students (sid)
+    ON UPDATE CASCADE
+    ON DELETE CASCADE,
+
+  FOREIGN KEY (assignment_id) REFERENCES assignments (id)
+    ON UPDATE CASCADE
+    ON DELETE CASCADE
+);
+
 -- persistent transformations applied when building final grades
 CREATE TABLE IF NOT EXISTS grade_operations (
   id INTEGER PRIMARY KEY,

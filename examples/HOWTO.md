@@ -10,39 +10,111 @@ contain afterwards.
 > saves when the block ends without an error and discards the changes if
 > it raises. The examples below call `cm.save()` after each step.
 
-## 0. Setup
+> **Commands.** Setting up a course is done with the `course` command (steps
+> 0 to 2). The rest is Python for now.
+
+## 0. Create the course directory
 
 ```sh
 uv sync                        # install courseutils + pinned dependencies
-export CANVAS_TOKEN=...        # read when cm.canvas is first used
+export CANVAS_TOKEN=...        # Canvas access token, needed by every command
+course setup cpe487 --canvas-id 12345678
 ```
 
-Canvas is always `https://sit.instructure.com`. The token only has to be set
-before the first `cm.canvas` access.
+```
+cpe487/
+├── course_config.py   # Canvas course ID, paths, policies
+├── data.xlsx          # course data, one sheet per table
+└── exports/           # Gradescope exports go here
+```
 
-Create the course directory's files:
+Canvas (always `https://sit.instructure.com`) is only read, not changed:
+
+- **Sections** named like `2026F CPE 487-A` are added to `sections`, or to
+  `lab_sections` if the part after the dash contains an `L` (e.g. `-LA`).
+  Sections with other names are skipped and listed. If no name looks like
+  that, all of them go in `sections`.
+- **Students** and observers in those sections are added to `students`:
+  - `status` is `enrolled`, or `audit` for observer-only users;
+  - if any user lacks an SIS id or email, setup stops and nothing is written.
+
+**Repeat it to update the roster.** Local students who are no longer on Canvas
+are set to `dropped`. The config file and everything else in the workbook are
+kept. Sections aren't added again, so you can remove one from the sheet
+(together with its students), or add one by hand: enter its exact Canvas name
+and leave `id` blank.
+
+**State:** `sections`, `lab_sections` and `students` are filled in.
+
+## 1. Fill in the config file and the workbook
+
+1. In `course_config.py`, adapt `configure_policies`. The comments there
+   explain every setting (see also [step 4](#4-configure-grading-policies)).
+   It is ordinary Python, run each time the course is opened.
+2. In `data.xlsx`, fill in two of the **green sheets**, leaving `canvas_id`
+   blank. The note on each column header explains it.
+   - `assignment_groups`: one row per assignment `type`, with its `weight` in
+     percent. **The weights must add up to 100.**
+   - `assignments`:
+     - `id` is the **local assignment ID** (e.g. `hw1`), used in export
+       filenames and policies. **It is also the title on Canvas.**
+     - `title` is a description for your own use. It isn't sent to Canvas.
+     - `due_at` and `lock_at` (last day for late work) look like
+       `2026-09-23 23:59`, in the course's time zone. Without a time, they
+       mean the end of that day.
+
+   Section times and locations are optional.
+3. Close the workbook. Every command stops, without doing anything, while it
+   is open in Excel or LibreOffice.
+
+## 2. Initialize the course on Canvas
 
 ```sh
-courseutils setup course --course-id 12345
+cd cpe487
+course init          # shows the changes and asks first; --yes skips that
 ```
 
+It turns on weighted assignment groups, creates a group for each type (named
+e.g. "Homework") and the assignments, then saves their Canvas IDs in the
+workbook. It stops before changing anything if the weights don't add up to
+100.
+
+- **New assignments aren't published.** Publish them on Canvas when they are
+  ready; until then, `course` commands list them as a reminder. Grades can
+  only be uploaded to published assignments.
+- **Repeat it after changing the workbook.** Current Canvas data is fetched
+  first, and only differences are sent. That also makes it safe to repeat
+  after it failed partway.
+- **The workbook wins:** a due date changed on Canvas is set back, so change
+  it in the workbook. Blank cells leave the Canvas value as it is.
+- A row without a `canvas_id` is linked to the Canvas assignment whose title
+  is exactly its `id`, or created. Once linked, an assignment can be renamed
+  on Canvas: titles are never changed. For an assignment that already exists
+  under another title, enter its `canvas_id` in the workbook first.
+
+To add or delete a single assignment in Python (see step 3):
+
+```python
+cm.canvas.create_assignment("quiz1", "Quiz 1", "quiz", 10, due_at="2026-10-01")
+cm.canvas.delete_assignment("quiz1")   # Canvas first, then local + its data
 ```
-course/
-├── courseutils_config.py   # course ID, paths, policies
-├── data.xlsx               # course data, one sheet per table
-└── exports/                # Gradescope exports go here
-```
 
-Existing files are never changed, so it is safe to repeat. Nothing is sent
-to Canvas. Then, by hand:
+**State:** `assignment_groups` and `assignments` have their Canvas IDs.
 
-1. In `courseutils_config.py`, check `COURSE_ID` and adapt
-   `configure_policies` (see [step 6](#6-configure-grading-policies)). It is
-   ordinary Python, run each time the course is opened.
-2. In `data.xlsx`, fill in the **green sheets** (see steps 2 and 4). The note
-   on each column header explains it.
+### Reminders
 
-## 1. Open the course
+Every command ends with what still has to be dealt with. `course status` shows
+only that. Reminders are worked out from the workbook and Canvas each time, so
+they stay until the cause is resolved:
+
+- grades that have to be built again, because their submissions or policies
+  changed;
+- grades that changed since they were last uploaded;
+- weights that don't add up to 100;
+- assignments that aren't on Canvas yet, differ from it, or aren't published;
+- weighted Canvas groups that aren't in the workbook.
+
+## 3. Open the course in Python
 
 ```python
 from courseutils.config import find_config, load_config
@@ -53,11 +125,13 @@ cm = load_config(find_config()).open()
 - `find_config` looks in the current directory and its parents.
 - `open` loads the workbook and registers the policies. Canvas and Gradescope
   aren't contacted yet: `cm.canvas` and `cm.gradescope` connect on first use.
-- Without a config file, use `CourseManager(COURSE_ID, Path("data.xlsx"))`
+- Without a config file, use `CourseManager(canvas_id, Path("data.xlsx"))`
   and register the policies yourself.
 
-Steps 2 to 4 can be run together, repeatedly, with
-`examples/initialize_course.py`.
+The two commands above are `cm.canvas.pull_sections()`,
+`cm.canvas.pull_students()`, `cm.canvas.enable_assignment_group_weights()` and
+`cm.canvas.sync_assignments()`. The last one takes `dry_run=True` to only
+return the changes.
 
 ### Converting a course.db from courseutils < 0.4
 
@@ -74,78 +148,30 @@ uv run python examples/migrate_sqlite.py course.db course.xlsx --check-grades
   any that differ, without saving.
 - The top of `migrate_sqlite.py` lists the changes your own scripts need.
 
-## 2. Define sections
+## 4. Configure grading policies
 
-Fill in the `sections` and `lab_sections` sheets. `name` must match Canvas's
-section name exactly, e.g. `2026F CPE 487-A`. A section suffix containing `L`
-(e.g. `-LA`) goes in `lab_sections`. Leave `id` blank, then:
+Policies live in `configure_policies` in the config file, and are registered
+each time the course is opened. `examples/policies.py` is a full example.
 
-```python
-cm.canvas.sync_sections()   # looks up the Canvas section IDs by name
-cm.save()
-```
+Each policy has a unique `priority`, and lower priorities run first.
+`policies.py` uses:
 
-**State:** `sections` and `lab_sections` are filled in.
+| Priority | Policy                    | Effect                                                |
+|----------|---------------------------|-------------------------------------------------------|
+| 5        | `DropPolicy`              | handles manual `drop` operations (marks the grade excused) |
+| 10       | `SlipDaysPolicy`          | spends each student's 3 slip days on late homework    |
+| 20       | `LatePenaltyPolicy`       | 20%/day for unwaived lateness, max 50%               |
+| 50       | `ClobberPolicy`           | raises a quiz to the best covering exam % if higher   |
 
-## 3. Pull the roster from Canvas
+A clobber treats an ungraded (NULL) quiz as 0, so the quiz gets the best
+covering exam %. Dropped quizzes are never clobbered. Exams that are
+dropped or ungraded are never used.
 
-```python
-cm.canvas.pull_students()
-cm.save()
-```
+Other built-ins: `ExtensionPolicy` (extra forgiven lateness for specific
+students/assignments) and `AdjustmentPolicy` (`Adjustment(points=...)` or
+`Adjustment(percent=...)`).
 
-- `pull_students` inserts or updates one `students` row per Canvas
-  student or observer in a known section:
-  - `status` is `enrolled`, or `audit` for observer-only users;
-  - `section_id` / `lab_section_id` are filled in from the section names.
-- Local students who are no longer on Canvas are set to `dropped`.
-- Users in other sections are ignored. If any user lacks an SIS id or
-  email, it raises and nothing changes.
-
-Re-run it whenever enrollment changes.
-
-**State:** `students` is filled in.
-
-## 4. Create assignment groups and assignments
-
-Fill in two sheets, leaving `canvas_id` blank:
-
-- `assignment_groups`: one row per `type`, with its `weight` in percent.
-- `assignments`:
-  - `id` is the **local assignment ID** (e.g. `hw1`), used in export
-    filenames and policies. **It is also the title on Canvas.**
-  - `title` is a description for your own use. It isn't sent to Canvas.
-  - `due_at` and `lock_at` (last day for late work) look like
-    `2026-09-23 23:59`, in the course's time zone. Without a time, they mean
-    the end of that day.
-
-```python
-cm.canvas.enable_assignment_group_weights()      # once per course
-cm.canvas.sync_assignments(dry_run=True)         # preview, changes nothing
-cm.canvas.sync_assignments()
-cm.save()
-```
-
-- Current Canvas data is fetched first, and only differences are sent. Both
-  calls return the list of changes.
-- **The workbook wins:** a due date changed on Canvas is set back, so change
-  it in the workbook. Blank cells leave the Canvas value as it is.
-- A row without a `canvas_id` is linked to the Canvas assignment whose title
-  is exactly its `id`, or created. So re-running is safe, also after it
-  failed partway.
-- Once linked, an assignment can be renamed on Canvas: titles are never
-  changed. For an assignment that already exists under another title, enter
-  its `canvas_id` in the workbook first.
-- Assignment types without a group get one, without a weight.
-
-To add or delete a single assignment in Python:
-
-```python
-cm.canvas.create_assignment("quiz1", "Quiz 1", "quiz", 10, due_at="2026-10-01")
-cm.canvas.delete_assignment("quiz1")   # Canvas first, then local + its data
-```
-
-**State:** `assignment_groups` and `assignments` are filled in.
+**State:** unchanged. Registering policies doesn't write anything.
 
 ## 5. Import Gradescope results
 
@@ -182,7 +208,7 @@ cm.save()
   - Missing submissions are kept with their status; grading treats them as 0.
 - **Students not on the roster:** their rows are skipped. A warning lists
   them, and `skipped` holds `{file, sid, name, email}` for each row.
-  Usually the fix is to run `pull_students` (step 3) and import again.
+  Usually the fix is to update the roster (step 0) and import again.
 
 Re-importing updates rows in place. It's safe to repeat after regrades.
 
@@ -211,32 +237,7 @@ Ada Lovelace,12345678,ada@example.edu,4,5,9,10,Graded,external,,,,
 `external`. It doesn't have to be unique: group members share their group's
 Gradescope ID, and any number of rows can be `external`.
 
-## 6. Configure grading policies
-
-Policies live in `configure_policies` in the config file, and are registered
-each time the course is opened. `examples/policies.py` is a full example.
-
-Each policy has a unique `priority`, and lower priorities run first.
-`policies.py` uses:
-
-| Priority | Policy                    | Effect                                                |
-|----------|---------------------------|-------------------------------------------------------|
-| 5        | `DropPolicy`              | handles manual `drop` operations (marks the grade excused) |
-| 10       | `SlipDaysPolicy`          | spends each student's 3 slip days on late homework    |
-| 20       | `LatePenaltyPolicy`       | 20%/day for unwaived lateness, max 50%               |
-| 50       | `ClobberPolicy`           | raises a quiz to the best covering exam % if higher   |
-
-A clobber treats an ungraded (NULL) quiz as 0, so the quiz gets the best
-covering exam %. Dropped quizzes are never clobbered. Exams that are
-dropped or ungraded are never used.
-
-Other built-ins: `ExtensionPolicy` (extra forgiven lateness for specific
-students/assignments) and `AdjustmentPolicy` (`Adjustment(points=...)` or
-`Adjustment(percent=...)`).
-
-**State:** unchanged. Registering policies doesn't write anything.
-
-## 7. Record one-off decisions (manual operations)
+## 6. Record one-off decisions (manual operations)
 
 ```python
 # excuse a quiz (handled by the DropPolicy at priority 5)
@@ -254,7 +255,7 @@ cm.save()
 
 **State:** `grade_operations` has your manual rows.
 
-## 8. Build grades
+## 7. Build grades
 
 ```python
 cm.build_grades()
@@ -304,12 +305,13 @@ for g in cm.get_rows(Grade):
     print(g.sid, g.assignment_id, g.score, g.excused, g.comments)
 ```
 
-## 9. Upload to Canvas
+## 8. Upload to Canvas
 
 ```python
 cm.canvas.diff_grades("hw0")                            # preview, changes nothing
 cm.canvas.upload_grades("hw0")                          # with comments
 cm.canvas.upload_grades("quiz1", include_comments=False)
+cm.save()
 ```
 
 - **Only differences are sent.** Current Canvas grades are fetched first, so
@@ -325,12 +327,13 @@ cm.canvas.upload_grades("quiz1", include_comments=False)
 - It waits for Canvas to finish, and raises if the upload fails or takes
   longer than `timeout` (600 s).
 
-**State:** the workbook is unchanged; Canvas now matches `grades` for that
-assignment.
+**State:** Canvas now matches `grades` for that assignment, and
+`uploaded_grades` records what was uploaded, so later changes are noticed. Save
+the workbook afterwards.
 
 ## Typical weekly loop
 
-Close the workbook in Excel first: saving refuses while Excel has it open.
+Close the workbook first: opening the course refuses while Excel has it open.
 
 ```python
 with load_config(find_config()).open() as cm:
@@ -364,8 +367,9 @@ holding an Excel table with the column names in the first row.
   `students`) are kept, and stay attached to their row by primary key. Row
   order is kept too; new rows are added at the bottom.
 - **Generated data:**
-  - `grades` is rebuilt by `build_grades`. It has a grey tab, is protected
-    (unprotected only on purpose, no password) and must not be edited.
+  - `grades` is rebuilt by `build_grades`, and `uploaded_grades` by uploads.
+    They have grey tabs, are protected (unprotected only on purpose, no
+    password) and must not be edited.
   - In `grade_operations`, rows with a `policy` (grey italics) are
     regenerated. Add or edit only rows without one.
 - **Formulas** aren't allowed in table columns. In columns you add, they

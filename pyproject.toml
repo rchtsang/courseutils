@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.scripts]
-courseutils = "courseutils.cli:main"
+course = "courseutils.cli:main"
 
 [dependency-groups]
 dev = [

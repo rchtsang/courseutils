@@ -1,7 +1,7 @@
 """The Python config file in a course's root directory.
 
-``courseutils setup`` writes it from :data:`TEMPLATE`. It is run every time
-the course is opened, so its values may be computed.
+``course setup`` writes it from ``course_config.py.template``. It is run every
+time the course is opened, so its values may be computed.
 """
 
 import importlib.util
@@ -12,66 +12,14 @@ from pathlib import Path
 from typing import Callable
 
 from . import CourseManager
-from .errors import ConfigError
+from .errors import ConfigError, EmptyRosterError
+from .workbook import check_not_open
 
-CONFIG_NAME = "courseutils_config.py"
+CONFIG_NAME = "course_config.py"
+TEMPLATE_PATH = Path(__file__).parent / "course_config.py.template"
 
-TEMPLATE = '''\
-"""Course configuration, run by courseutils every time it opens the course.
-
-This is ordinary Python: values may be computed, and other modules in this
-directory may be imported. Relative paths are relative to this file.
-"""
-
-from datetime import timedelta
-
-from courseutils.policy import (
-    ClobberPolicy,
-    DropPolicy,
-    LatePenaltyPolicy,
-    SlipDaysPolicy,
-)
-
-# The number in the course's Canvas URL: .../courses/<COURSE_ID>
-COURSE_ID = {course_id}
-
-# Course data: sections, assignments, students, grades, ...
-WORKBOOK = "data.xlsx"
-
-# Gradescope exports: scores-<id>.csv and evaluations-<id>/
-EXPORTS = "exports"
-
-
-def configure_policies(cm):
-    """Register the policies used to build grades.
-
-    Lower priorities run first, and each must be unique. Adapt or remove
-    the examples below.
-    """
-    cm.register_policies([
-        # handles drops granted to individual students with
-        # cm.add_operation(sid, assignment_id, "drop", 5, {{"reason": "..."}})
-        DropPolicy(cm, id="drops", priority=5),
-
-        # SlipDaysPolicy(
-        #     cm, id="homework-slip-days", priority=10,
-        #     allowance=timedelta(days=3),
-        #     assignment_types=("homework",),
-        # ),
-        # LatePenaltyPolicy(
-        #     cm, id="homework-late-penalty", priority=20,
-        #     # 20% per day, at most 50%
-        #     penalty=lambda score, lateness: score * (
-        #         1 - min(0.2 * (lateness / timedelta(days=1)), 0.5)),
-        #     assignment_types=("homework",),
-        # ),
-        # ClobberPolicy(
-        #     cm, id="quiz-clobbers", priority=50,
-        #     # exam -> quizzes it covers
-        #     clobbers={{"midterm": ["quiz1", "quiz2"]}},
-        # ),
-    ])
-'''
+DEFAULT_WORKBOOK = "data.xlsx"
+DEFAULT_EXPORTS = "exports"
 
 
 @dataclass(frozen=True)
@@ -79,7 +27,7 @@ class CourseConfig:
     """Values read from a config file."""
 
     path: Path
-    course_id: int | None
+    canvas_id: int
     workbook: Path
     exports: Path
     configure_policies: Callable[[CourseManager], None] | None
@@ -93,18 +41,18 @@ class CourseConfig:
         """
         Load the course workbook and register the course's policies.
 
-        :raises ConfigError: if the config has no course id, or the workbook
-            does not exist
+        :raises ConfigError: if the workbook does not exist
+        :raises WorkbookConflictError: if the workbook is open in a
+            spreadsheet program, since saving would then fail
         """
-        if self.course_id is None:
-            raise ConfigError(f"set COURSE_ID in {self.path}")
         if not self.workbook.is_file():
             raise ConfigError(
-                f"workbook not found: {self.workbook}; run `courseutils setup` "
-                f"to create it, or change WORKBOOK in {self.path}"
+                f"workbook not found: {self.workbook}; run `course setup` "
+                f"again to create it, or change WORKBOOK in {self.path}"
             )
+        check_not_open(self.workbook)
         cm = CourseManager(
-            self.course_id, self.workbook,
+            self.canvas_id, self.workbook,
             root=self.root, grading_path=self.exports)
         try:
             if self.configure_policies is not None:
@@ -130,7 +78,7 @@ def find_config(directory: Path | None = None) -> Path:
             return path
     raise ConfigError(
         f"no {CONFIG_NAME} in {directory} or its parents; run "
-        "`courseutils setup` in the course directory to create one"
+        "`course setup` to create a course"
     )
 
 
@@ -147,7 +95,7 @@ def load_config(path: Path) -> CourseConfig:
     # installed ones
     if str(path.parent) not in sys.path:
         sys.path.append(str(path.parent))
-    spec = importlib.util.spec_from_file_location("courseutils_config", path)
+    spec = importlib.util.spec_from_file_location("course_config", path)
     module = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(module)
@@ -162,11 +110,13 @@ def load_config(path: Path) -> CourseConfig:
         where = f"{path}:{lines[-1]}" if lines else str(path)
         raise ConfigError(f"{where}: {type(error).__name__}: {error}") from error
 
-    course_id = getattr(module, "COURSE_ID", None)
-    if course_id is not None and type(course_id) is not int:
-        raise ConfigError(f"{path}: COURSE_ID must be a number: {course_id!r}")
+    canvas_id = getattr(module, "CANVAS_ID", None)
+    if type(canvas_id) is not int:
+        raise ConfigError(f"{path}: CANVAS_ID must be a number: {canvas_id!r}")
     paths = {}
-    for name, default in (("WORKBOOK", "data.xlsx"), ("EXPORTS", "exports")):
+    for name, default in (
+        ("WORKBOOK", DEFAULT_WORKBOOK), ("EXPORTS", DEFAULT_EXPORTS),
+    ):
         value = getattr(module, name, default)
         if not isinstance(value, (str, Path)):
             raise ConfigError(f"{path}: {name} must be a path: {value!r}")
@@ -176,39 +126,90 @@ def load_config(path: Path) -> CourseConfig:
         raise ConfigError(f"{path}: configure_policies must be a function")
     return CourseConfig(
         path=path,
-        course_id=course_id,
+        canvas_id=canvas_id,
         workbook=paths["WORKBOOK"],
         exports=paths["EXPORTS"],
         configure_policies=configure_policies,
     )
 
 
-def setup_course(
-    directory: Path, course_id: int | None = None,
-) -> tuple[CourseConfig, list[Path]]:
-    """
-    Create the config file, workbook and exports directory of a course.
+@dataclass(frozen=True)
+class SetupResult:
+    """What :func:`setup_course` did."""
 
-    Whatever exists already is kept as it is, so this is safe to repeat.
+    config: CourseConfig
+    # files and directories that did not exist before
+    created: list[Path]
+    # rows now in each of the sections, lab_sections and students sheets
+    counts: dict[str, int]
+    # names of Canvas sections that were not added
+    skipped_sections: list[str]
+    # why no students were pulled, if so
+    roster_problem: str | None
+
+
+def setup_course(directory: Path, canvas_id: int) -> SetupResult:
+    """
+    Create a course directory from a Canvas course, which is only read.
+
+    Writes the config file and a workbook with the course's sections and
+    roster. Safe to repeat: an existing config file is kept, and in an
+    existing workbook only students and missing section ids are updated (see
+    :meth:`CanvasManager.pull_sections` and ``pull_students``). Nothing is
+    written if Canvas cannot be read.
 
     :param directory:  course directory, created if needed
-    :param course_id:  Canvas course id to put in a new config file
-    :returns: the config, and the paths that were created
+    :param canvas_id:  Canvas course id
+    :raises ConfigError: if the directory is set up for another course
     """
     directory = Path(directory).resolve()
-    directory.mkdir(parents=True, exist_ok=True)
-    created = []
     path = directory / CONFIG_NAME
-    if not path.exists():
-        path.write_text(TEMPLATE.format(course_id=course_id), encoding="utf-8")
+    created = []
+    if path.exists():
+        config = load_config(path)
+        if config.canvas_id != canvas_id:
+            raise ConfigError(
+                f"{path} is for Canvas course {config.canvas_id}, not "
+                f"{canvas_id}; use another directory"
+            )
+        workbook, exports = config.workbook, config.exports
+    else:
         created.append(path)
-    config = load_config(path)
-    if not config.workbook.exists():
-        # the course id is only used to contact Canvas
-        with CourseManager(config.course_id or 0, config.workbook):
-            pass
-        created.append(config.workbook)
-    if not config.exports.exists():
-        config.exports.mkdir(parents=True)
-        created.append(config.exports)
-    return config, created
+        workbook = directory / DEFAULT_WORKBOOK
+        exports = directory / DEFAULT_EXPORTS
+    created += [item for item in (workbook, exports) if not item.exists()]
+
+    check_not_open(workbook)
+    cm = CourseManager(canvas_id, workbook, root=directory, grading_path=exports)
+    try:
+        skipped = cm.canvas.pull_sections()
+        roster_problem = None
+        try:
+            cm.canvas.pull_students()
+        except EmptyRosterError as error:
+            roster_problem = str(error)
+
+        exports.mkdir(parents=True, exist_ok=True)
+        if path in created:
+            path.write_text(
+                _config_text(canvas_id, cm.canvas.course.name), encoding="utf-8")
+        cm.save()
+        counts = {
+            table: cm.db_conn.execute(
+                f"SELECT count(*) FROM {table}").fetchone()[0]
+            for table in ("sections", "lab_sections", "students")
+        }
+    finally:
+        cm.close()
+    return SetupResult(
+        load_config(path), created, counts, skipped, roster_problem)
+
+
+def _config_text(canvas_id: int, course_name: str) -> str:
+    # the name goes into a docstring, which it must not be able to end
+    name = " ".join(course_name.replace("\\", "/").replace('"', "'").split())
+    return (
+        TEMPLATE_PATH.read_text(encoding="utf-8")
+        .replace("__CANVAS_ID__", str(canvas_id))
+        .replace("__COURSE_NAME__", name)
+    )

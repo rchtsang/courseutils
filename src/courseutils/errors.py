@@ -32,5 +32,9 @@ class CanvasError(CourseUtilsError, RuntimeError):
     """Canvas cannot be used, or is not in the state an operation needs."""
 
 
+class EmptyRosterError(CanvasError):
+    """Canvas has no students in the course's sections."""
+
+
 class CanvasTimeoutError(CanvasError, TimeoutError):
     """Canvas did not finish a background job in time."""

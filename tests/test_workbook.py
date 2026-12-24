@@ -12,7 +12,7 @@ from courseutils import CourseManager
 from courseutils.models import Assignment, Grade, Student, Submission
 from courseutils.policy import DropPolicy
 from courseutils.workbook import (
-    GENERATED_NOTE,
+    GENERATED_TABLES,
     TABLE_ORDER,
     WorkbookConflictError,
     WorkbookError,
@@ -132,7 +132,7 @@ class WorkbookTests(unittest.TestCase):
         ws = wb['grades']
 
         self.assertTrue(ws.protection.sheet)
-        self.assertIn(GENERATED_NOTE, ws['A1'].comment.text)
+        self.assertIn(GENERATED_TABLES['grades'], ws['A1'].comment.text)
         ops = wb['grade_operations']
         policy_col = self.header(ops).index('policy')
         fonts = {
@@ -265,7 +265,7 @@ class WorkbookTests(unittest.TestCase):
 
         lock = self.root / "~$course.xlsx"
         lock.touch()
-        with self.assertRaisesRegex(WorkbookConflictError, "open in Excel"):
+        with self.assertRaisesRegex(WorkbookConflictError, "open in another program"):
             cm.save()
         lock.unlink()
         # a later session does not overwrite unsaved changes
