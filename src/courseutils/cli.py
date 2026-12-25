@@ -6,6 +6,7 @@ import sys
 import tempfile
 import warnings
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Iterator
@@ -23,6 +24,7 @@ from .checks import (
     check_weights, count_changes, find_reminders, grade_rows, outdated_grades,
     pending_uploads, score_rows)
 from .config import find_config, load_config, setup_course
+from .db import discarding
 from .errors import CourseDataError, CourseUtilsError
 from .scores import create_script
 from .workbook import convert_sqlite, migrate_workbook
@@ -202,6 +204,78 @@ def print_other_sections(names: list[str]):
             f"{escape(', '.join(names))}")
 
 
+@dataclass(frozen=True)
+class RosterChanges:
+    """What reading the roster from Canvas changed in the workbook's data."""
+
+    # whether there were students before
+    had_students: bool
+    added: list[dict]
+    # before and after
+    changed: list[tuple[dict, dict]]
+    sections_changed: bool
+    # by id, of lecture and lab sections
+    section_names: dict[int, str]
+    # Canvas sections that are not in the workbook
+    other_sections: list[str]
+
+    def __bool__(self) -> bool:
+        return bool(self.added or self.changed or self.sections_changed)
+
+
+def pull_roster(cm: CourseManager) -> RosterChanges:
+    """Update sections and students from Canvas, without saving."""
+    def rows(table, key):
+        return {row[key]: dict(row) for row in cm.db_conn.execute(
+            f"SELECT * FROM {table}")}
+
+    def sections():
+        return rows("sections", "id"), rows("lab_sections", "id")
+
+    before, sections_before = rows("students", "canvas_id"), sections()
+    others = cm.canvas.pull_sections()
+    cm.canvas.pull_students()
+    after, sections_after = rows("students", "canvas_id"), sections()
+    return RosterChanges(
+        had_students=bool(before),
+        added=[after[id] for id in after if id not in before],
+        changed=[(before[id], after[id]) for id in after
+                 if id in before and before[id] != after[id]],
+        sections_changed=sections_before != sections_after,
+        section_names={
+            id: row["name"] for table in sections_after
+            for id, row in table.items()},
+        other_sections=others,
+    )
+
+
+def print_roster_changes(changes: RosterChanges, verbs=("added", "changed")):
+    """
+    List the students that changed.
+
+    :param verbs:  how to call new and changed students
+    """
+    def show(field, value):
+        if value is None:
+            return "none"
+        return str(changes.section_names.get(value, value)
+                   if field.endswith("section_id") else value)
+
+    if changes.added:
+        console.print(f"[green]{len(changes.added)} student(s) {verbs[0]}[/]")
+        if changes.had_students:  # not the whole class
+            for student in changes.added:
+                console.print(f"  {escape(student['name'])}")
+    if changes.changed:
+        console.print(f"[green]{len(changes.changed)} student(s) {verbs[1]}[/]")
+    for old, new in changes.changed:
+        details = ", ".join(
+            f"{field.removesuffix('_id').replace('_', ' ')} "
+            f"{show(field, old[field])} -> {show(field, new[field])}"
+            for field in new if old[field] != new[field])
+        console.print(f"  {escape(new['name'])}: {escape(details)}")
+
+
 @app.command()
 def pull():
     """
@@ -211,50 +285,14 @@ def pull():
     emails, statuses and sections. Canvas is not changed.
     """
     with open_course() as cm:
-        def rows(table, key):
-            return {row[key]: dict(row) for row in cm.db_conn.execute(
-                f"SELECT * FROM {table}")}
-
-        def sections():
-            return rows("sections", "id"), rows("lab_sections", "id")
-
-        before, sections_before = rows("students", "canvas_id"), sections()
         with error_console.status("Reading Canvas"):
-            others = cm.canvas.pull_sections()
-            cm.canvas.pull_students()
-        after, sections_after = rows("students", "canvas_id"), sections()
-        if (before, sections_before) != (after, sections_after):
+            changes = pull_roster(cm)
+        if changes:
             cm.save()
-
-        added = [after[id] for id in after if id not in before]
-        changed = [(before[id], after[id]) for id in after
-                   if id in before and before[id] != after[id]]
-        names = {
-            id: row["name"] for table in sections_after
-            for id, row in table.items()}
-
-        def show(field, value):
-            if value is None:
-                return "none"
-            return str(names.get(value, value) if field.endswith("section_id")
-                       else value)
-
-        if not added and not changed:
+        if not changes.added and not changes.changed:
             console.print("The roster is already up to date.")
-        if added:
-            console.print(f"[green]{len(added)} student(s) added[/]")
-            if before:  # not the whole class
-                for student in added:
-                    console.print(f"  {escape(student['name'])}")
-        if changed:
-            console.print(f"[green]{len(changed)} student(s) changed[/]")
-        for old, new in changed:
-            details = ", ".join(
-                f"{field.removesuffix('_id').replace('_', ' ')} "
-                f"{show(field, old[field])} -> {show(field, new[field])}"
-                for field in new if old[field] != new[field])
-            console.print(f"  {escape(new['name'])}: {escape(details)}")
-        print_other_sections(others)
+        print_roster_changes(changes)
+        print_other_sections(changes.other_sections)
 
 
 Assignments = Annotated[list[str], typer.Argument(
@@ -313,6 +351,153 @@ def build():
         for id, count in changed.items():
             console.print(
                 f"[green]{escape(id)}[/]  {count} grade(s) new or changed")
+
+
+@app.command()
+def diff(
+    assignments: Annotated[list[str] | None, typer.Argument(
+        metavar="[ASSIGNMENT]...",
+        help="Ids in the assignments sheet. Compares only these, and lists "
+        "every student whose grade differs.")] = None,
+    comments: Annotated[bool, typer.Option(
+        "--comments/--no-comments",
+        help="Also compare the grade comments.")] = True,
+):
+    """
+    Show the differences between Canvas and the workbook. Changes nothing.
+
+    Compares the roster, the assignments with their groups, and all grades as
+    they were last built. Grades that differ are listed by student; those that
+    only the workbook or only Canvas has are counted.
+
+    `course status` is the shorter list of what still has to be done. It does
+    not notice changes to the roster or to grades on Canvas.
+    """
+    cm = load_config(find_config()).open()
+    try:
+        known = {row["id"]: row["canvas_id"] for row in cm.db_conn.execute(
+            "SELECT id, canvas_id FROM assignments ORDER BY rowid")}
+        ids = list(dict.fromkeys(assignments or known))
+        if unknown := [id for id in ids if id not in known]:
+            raise CourseDataError(
+                f"not in the assignments sheet of {cm.path}: {', '.join(unknown)}")
+        if not assignments:
+            diff_roster(cm)
+            console.print()
+        unpublished = diff_assignments(cm, ids if assignments else None)
+        diff_all_grades(
+            cm, [id for id in ids if known[id] is not None and id not in unpublished],
+            comments, details=bool(assignments))
+    finally:
+        cm.close()
+
+
+def diff_roster(cm: CourseManager):
+    """Show what `course pull` would change."""
+    console.print("[bold]Roster[/]  [dim]workbook -> Canvas[/]")
+    try:
+        with error_console.status("Comparing the roster"), \
+                discarding(cm.db_conn, "diff_roster"):
+            changes = pull_roster(cm)
+    except CourseUtilsError as error:
+        print_warning(f"the roster was not compared: {error}")
+        return
+    print_roster_changes(changes, ("only on Canvas", "different"))
+    if changes:
+        if not changes.added and not changes.changed:
+            console.print("The sections differ.")
+        console.print("`course pull` updates the workbook.")
+    else:
+        console.print("No differences.")
+    print_other_sections(changes.other_sections)
+
+
+def diff_assignments(cm: CourseManager, ids: list[str] | None) -> list[str]:
+    """
+    Show what `course init` would change, and what only Canvas has.
+
+    :param ids:  assignments to show, or None for all and their groups
+    :returns: ids of the assignments that are not published
+    """
+    console.print("[bold]Assignments[/]  [dim]Canvas -> workbook[/]")
+    try:
+        with error_console.status("Comparing assignments"):
+            status = cm.canvas.check_assignments()
+    except CourseUtilsError as error:
+        print_warning(f"the assignments were not compared: {error}")
+        return []
+    changes, enable = status.changes, not status.weighted
+    unpublished = status.unpublished
+    if ids is not None:
+        changes = [
+            change for change in changes
+            if change.kind == "assignment" and change.id in ids]
+        enable = False
+        unpublished = [id for id in unpublished if id in ids]
+    if enable:
+        console.print("Canvas does not weight grades by assignment group.")
+    if changes:
+        console.print(changes_table(
+            changes, getattr(cm.canvas.course, "time_zone", None)))
+    if changes or enable:
+        console.print("`course init` changes Canvas to match the workbook.")
+    else:
+        console.print("No differences.")
+    if unpublished:
+        console.print(
+            f"Not published, so without grades: {escape(', '.join(unpublished))}")
+    if ids is None and status.other_assignments:
+        console.print(
+            "Canvas assignments that are not in the workbook: "
+            f"{escape(', '.join(status.other_assignments))}")
+    if ids is None and status.other_weights:
+        console.print(
+            "Weighted Canvas assignment groups that are not in the workbook: "
+            + escape(", ".join(
+                f"{name} ({weight:g}%)"
+                for name, weight in status.other_weights.items())))
+    return unpublished
+
+
+def diff_all_grades(
+    cm: CourseManager, ids: list[str], comments: bool, details: bool,
+):
+    """Show how grades differ, including those `course push` leaves alone."""
+    console.print("\n[bold]Grades[/]  [dim]Canvas -> workbook[/]")
+    try:
+        if outdated := [id for id in outdated_grades(cm) if id in ids]:
+            print_warning(
+                f"the grades of {', '.join(outdated)} are out of date; run "
+                "`course build` to compare the current ones")
+    except CourseUtilsError as error:
+        print_warning(f"grades cannot be built: {error}")
+
+    pushable = []
+    found = skipped = False
+    for id in ids:
+        try:
+            with error_console.status(f"Comparing the grades of {escape(id)}"):
+                changes = cm.canvas.diff_grades(id, comments, canvas_only=True)
+        except CourseUtilsError as error:
+            print_warning(f"the grades of {id} were not compared: {error}")
+            skipped = True
+            continue
+        if changes:
+            found = True
+            if any(change.new is not None for change in changes):
+                pushable.append(id)
+            print_grade_changes(cm, id, changes, details)
+    if pushable:
+        # with ids: without, push skips grades that only changed on Canvas
+        console.print(
+            f"`course push {escape(' '.join(pushable))}` changes Canvas to match "
+            "the workbook.")
+    if found and not details:
+        console.print("`course diff ASSIGNMENT` lists every student.")
+    if not ids:
+        console.print("No published assignments to compare.")
+    elif not found and not skipped:
+        console.print("No differences.")
 
 
 @app.command()
@@ -393,12 +578,15 @@ def elapsed_time(message: str) -> Iterator[None]:
 
 def print_grade_changes(
     cm: CourseManager, assignment_id: str, changes: "list[GradeChange]",
+    details: bool = False,
 ):
     """
     Describe what a push would do to an assignment.
 
     Grades that replace another one are listed, since those are the ones that
     can go wrong. New grades are only counted.
+
+    :param details:  list every student instead
     """
     name = f"[bold]{escape(assignment_id)}[/]"
     if not changes:
@@ -412,7 +600,8 @@ def print_grade_changes(
     new = sum(change.old is None for change in changes)
     replaced = [
         change for change in changes
-        if change.grade_changed and change.old is not None]
+        if change.grade_changed and None not in (change.old, change.new)]
+    canvas_only = sum(change.new is None for change in changes)
     posted = sum(change.comment is not None for change in changes)
     deleted = sum(len(change.stale_comment_ids) for change in changes)
     parts = [
@@ -420,15 +609,25 @@ def print_grade_changes(
             (new, "new grade(s)"), (len(replaced), "changed grade(s)"),
             (posted, "comment(s) to post"),
             (deleted, "outdated comment(s) to delete"),
+            (canvas_only, "grade(s) only on Canvas"),
         ) if count]
     console.print(f"{name}  {', '.join(parts)}")
 
     def show(grade):
+        if grade is None:
+            return "none"
         return f"{grade:g}" if isinstance(grade, float) else str(grade)
 
-    for change in replaced:
-        console.print(
-            f"  {escape(change.name)}: {show(change.old)} -> {show(change.new)}")
+    for change in changes if details else replaced:
+        parts = []
+        if change.grade_changed:
+            parts.append(f"{show(change.old)} -> {show(change.new)}")
+        if details and change.comment is not None:
+            parts.append("comment to post")
+        if details and change.stale_comment_ids:
+            parts.append(
+                f"{len(change.stale_comment_ids)} outdated comment(s) to delete")
+        console.print(f"  {escape(change.name)}: {', '.join(parts)}")
 
 
 @app.command()

@@ -126,6 +126,19 @@ they stay until the cause is resolved:
 - assignments that aren't on Canvas yet, differ from it, or aren't published;
 - weighted Canvas groups that aren't in the workbook.
 
+### Differences from Canvas
+
+```sh
+course diff                       # roster, assignments and all grades
+course diff hw0                   # only hw0, listing every student
+```
+
+This changes nothing. It shows what `course pull`, `course init` and `course
+push` would do, and what only Canvas has: other assignments, and grades of
+students who have none in the workbook. Unlike `course status`, it also notices
+grades that were changed on Canvas after a push. Grades are compared as they
+were last built.
+
 ## 3. Open the course in Python
 
 ```python
@@ -371,6 +384,7 @@ published yet are skipped.
 
 ```python
 cm.canvas.diff_grades("hw0")                            # preview, changes nothing
+cm.canvas.diff_grades("hw0", canvas_only=True)          # also what only Canvas has
 cm.canvas.upload_grades("hw0")                          # with comments
 cm.canvas.upload_grades("quiz1", include_comments=False)
 cm.save()

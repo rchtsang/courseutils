@@ -4,7 +4,7 @@ import sqlite3 as sql
 from collections import Counter, defaultdict
 from typing import TYPE_CHECKING
 
-from .db import round_real
+from .db import discarding, round_real
 from .errors import CourseDataError, CourseUtilsError
 
 if TYPE_CHECKING:
@@ -93,13 +93,9 @@ def outdated_grades(cm: "CourseManager") -> list[str]:
     :returns: ids of the assignments
     """
     before = grade_rows(cm.db_conn)
-    cm.db_conn.execute("SAVEPOINT outdated_grades")
-    try:
+    with discarding(cm.db_conn, "outdated_grades"):
         cm.build_grades()
         after = grade_rows(cm.db_conn)
-    finally:
-        cm.db_conn.execute("ROLLBACK TO SAVEPOINT outdated_grades")
-        cm.db_conn.execute("RELEASE SAVEPOINT outdated_grades")
     return list(count_changes(cm.db_conn, before, after))
 
 
@@ -196,8 +192,8 @@ def find_reminders(cm: "CourseManager") -> list[str]:
         for c in status.changes if c.action == "update"
     ]:
         reminders.append(
-            f"different on Canvas: {', '.join(different)}; correct the workbook, "
-            "or run `course init` to change Canvas")
+            f"different on Canvas: {', '.join(different)}; see `course diff`, then "
+            "correct the workbook, or run `course init` to change Canvas")
     if status.other_weights:
         reminders.append(
             "Canvas has weighted assignment groups that are not in the workbook: "

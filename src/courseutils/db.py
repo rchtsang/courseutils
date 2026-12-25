@@ -402,6 +402,17 @@ def savepoint(db_conn: sql.Connection, name: str) -> Iterator[None]:
         db_conn.execute(f"RELEASE SAVEPOINT {name}")
 
 
+@contextmanager
+def discarding(db_conn: sql.Connection, name: str) -> Iterator[None]:
+    """Undo everything the block changes, to see what it would do."""
+    db_conn.execute(f"SAVEPOINT {name}")
+    try:
+        yield
+    finally:
+        db_conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+        db_conn.execute(f"RELEASE SAVEPOINT {name}")
+
+
 def get_tablenames(db_conn: sql.Connection) -> dict[str,list[str]]:
     """
     Get table names and table column names

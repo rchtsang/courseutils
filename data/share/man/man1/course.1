@@ -16,6 +16,8 @@ course \- manage a course's roster, assignments and grades
 .br
 \fBcourse build\fR
 .br
+\fBcourse diff\fR [\fIASSIGNMENT\fR ...] [\fB\-\-no\-comments\fR]
+.br
 \fBcourse push\fR [\fIASSIGNMENT\fR ...] [\fB\-\-no\-comments\fR] [\fB\-\-yes\fR]
 .br
 \fBcourse repl\fR
@@ -104,6 +106,18 @@ Ids in the assignments sheet, e.g. hw1.
 Work out all grades from the scores, policies and manual operations.
 .PP
 Nothing is sent to Canvas.
+.SS \fBcourse diff\fR [\fIASSIGNMENT\fR ...] [\fB\-\-no\-comments\fR]
+Show the differences between Canvas and the workbook. Changes nothing.
+.PP
+Compares the roster, the assignments with their groups, and all grades as they were last built. Grades that differ are listed by student; those that only the workbook or only Canvas has are counted.
+.PP
+\fBcourse status\fR is the shorter list of what still has to be done. It does not notice changes to the roster or to grades on Canvas.
+.TP
+\fIASSIGNMENT\fR ...
+Ids in the assignments sheet. Compares only these, and lists every student whose grade differs.
+.TP
+\fB\-\-comments\fR, \fB\-\-no\-comments\fR
+Also compare the grade comments.
 .SS \fBcourse push\fR [\fIASSIGNMENT\fR ...] [\fB\-\-no\-comments\fR] [\fB\-\-yes\fR]
 Push grades to Canvas.
 .PP
@@ -145,6 +159,8 @@ Show the manual of all commands, files and sheets.
 Commands end by listing what still has to be dealt with, and
 .B course status
 shows only that.
+.B course diff
+shows the differences from Canvas in detail.
 Reminders are worked out from the workbook and Canvas each time, so they are
 repeated until the cause is resolved:
 .IP \(bu 2
@@ -239,6 +255,15 @@ A script that provides the scores of an assignment, see
 1 if something is wrong or a question was answered with no, and 2 if the command
 was not used correctly.
 .SH EXAMPLES
+Compare everything with Canvas, then every student's grade for one assignment:
+.PP
+.RS
+.nf
+course diff
+course diff hw1
+.fi
+.RE
+.PP
 See what would be sent to Canvas, and answer no to send nothing:
 .PP
 .RS

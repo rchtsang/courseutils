@@ -57,6 +57,8 @@ __COMMANDS__
 Commands end by listing what still has to be dealt with, and
 .B course status
 shows only that.
+.B course diff
+shows the differences from Canvas in detail.
 Reminders are worked out from the workbook and Canvas each time, so they are
 repeated until the cause is resolved:
 .IP \(bu 2
@@ -151,6 +153,15 @@ A script that provides the scores of an assignment, see
 1 if something is wrong or a question was answered with no, and 2 if the command
 was not used correctly.
 .SH EXAMPLES
+Compare everything with Canvas, then every student's grade for one assignment:
+.PP
+.RS
+.nf
+course diff
+course diff hw1
+.fi
+.RE
+.PP
 See what would be sent to Canvas, and answer no to send nothing:
 .PP
 .RS

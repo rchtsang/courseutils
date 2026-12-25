@@ -688,6 +688,21 @@ class UploadGradesTests(unittest.TestCase):
         self.assertEqual(assignment.server.deleted, [])
         self.assertIsNone(assignment.grade_data)
 
+    def test_diff_grades_can_include_what_only_canvas_has(self):
+        self.db_conn.execute("DELETE FROM grades WHERE sid = 's2'")
+        self.canvas.course = FakeCourse(FakeUploadAssignment(None, submissions=[
+            submission(1, 8.0, [(1, 900, generated('Clobbered by midterm'))]),
+            submission(2, 5.0),
+            submission(3, excused=True),
+            submission(9, 1.0),  # not in the workbook
+        ]))
+
+        self.assertEqual(self.canvas.diff_grades('quiz1'), [])
+        self.assertEqual(
+            [(c.sid, c.old, c.new)
+             for c in self.canvas.diff_grades('quiz1', canvas_only=True)],
+            [('s2', 5.0, None), ('s3', EXCUSED, None)])
+
     def test_unknown_assignment(self):
         with self.assertRaisesRegex(CourseUtilsError, 'no such assignment: hw9'):
             self.canvas.upload_grades('hw9')

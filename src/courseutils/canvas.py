@@ -70,7 +70,8 @@ class GradeChange:
     canvas_id: int
     # a score, EXCUSED, or None when ungraded on Canvas
     old: float | str | None
-    new: float | str
+    # None if only Canvas has a grade, see CanvasManager.diff_grades
+    new: float | str | None
     # comment to post, or None if Canvas already has it (or it has none)
     comment: str | None = None
     # outdated courseutils comments to delete
@@ -118,6 +119,8 @@ class AssignmentStatus:
     unpublished: list[str]
     # weights of Canvas assignment groups that are not in the workbook
     other_weights: dict[str, float]
+    # titles of Canvas assignments that are not in the workbook
+    other_assignments: list[str]
 
 
 def _submission_grade(submission) -> float | str | None:
@@ -458,7 +461,12 @@ class CanvasManager:
     def _uploadable_assignment(self, assignment_id: str):
         """Return the published Canvas assignment for a local assignment."""
         canvas_id = self._canvas_id(assignment_id)
-        assignment = self.course.get_assignment(canvas_id)
+        try:
+            assignment = self.course.get_assignment(canvas_id)
+        except ResourceDoesNotExist as error:
+            raise CanvasError(
+                f"assignment {assignment_id} is linked to Canvas id {canvas_id}, "
+                "which no longer exists") from error
         if not assignment.published:
             # canvas answers an unpublished assignment with a generic
             # "user not authorized to perform that action"
@@ -472,6 +480,7 @@ class CanvasManager:
         self,
         assignment_id: str,
         include_comments: bool = True,
+        canvas_only: bool = False,
     ) -> list[GradeChange]:
         """
         Compare an assignment's local grades with Canvas
@@ -483,15 +492,20 @@ class CanvasManager:
         :type       assignment_id:      str
         :param      include_comments:   also compare grade comments
         :type       include_comments:   bool
+        :param      canvas_only:        also return enrolled students who only
+                                        have a grade on Canvas, with ``new``
+                                        None. An upload leaves those alone.
+        :type       canvas_only:        bool
         :returns:   the changes :meth:`upload_grades` would make, by name
         :rtype:     list[GradeChange]
         """
         return self._diff_grades(
             self._uploadable_assignment(assignment_id),
-            assignment_id, include_comments)
+            assignment_id, include_comments, canvas_only)
 
     def _diff_grades(
         self, assignment, assignment_id: str, include_comments: bool,
+        canvas_only: bool = False,
     ) -> list[GradeChange]:
         submissions = {
             submission.user_id: submission
@@ -508,19 +522,23 @@ class CanvasManager:
         for row in self.db_conn.execute("""
             SELECT s.sid, s.name, s.canvas_id, g.score, g.comments, g.excused
             FROM students s
-            JOIN grades g
-            ON s.sid = g.sid
-            WHERE g.assignment_id = ? AND s.status = 'enrolled'
+            LEFT JOIN grades g
+            ON s.sid = g.sid AND g.assignment_id = ?
+            WHERE s.status = 'enrolled'
             ORDER BY s.sortable_name, s.sid
         """, (assignment_id,)).fetchall():
+            submission = submissions.get(row['canvas_id'])
+            old = _submission_grade(submission)
             if row['excused']:
                 new = EXCUSED
             elif row['score'] is None:
+                if canvas_only and old is not None:
+                    changes.append(GradeChange(
+                        sid=row['sid'], name=row['name'],
+                        canvas_id=row['canvas_id'], old=old, new=None))
                 continue
             else:
                 new = row['score']
-            submission = submissions.get(row['canvas_id'])
-            old = _submission_grade(submission)
 
             comment, stale = None, ()
             if include_comments:
@@ -787,6 +805,11 @@ class CanvasManager:
         changes = self._sync_all(groups, assignments, dry_run=True)
         types = {row['type'] for row in self.db_conn.execute(
             "SELECT type FROM assignment_groups")}
+        local = self.db_conn.execute(
+            "SELECT id, canvas_id FROM assignments").fetchall()
+        # an assignment titled like a local id would be linked to it
+        known = {row['canvas_id'] for row in local}
+        known_titles = {row['id'] for row in local if row['canvas_id'] is None}
         linked = {row['canvas_id'] for row in self.db_conn.execute(
             "SELECT canvas_id FROM assignment_groups")}
         return AssignmentStatus(
@@ -805,6 +828,11 @@ class CanvasManager:
                 and group.name not in {type.title() for type in types}
                 and getattr(group, 'group_weight', None)
             },
+            other_assignments=[
+                assignment.name for assignment in assignments.values()
+                if assignment.id not in known
+                and assignment.name not in known_titles
+            ],
         )
 
     def sync_assignment_group(

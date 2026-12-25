@@ -351,6 +351,87 @@ class CliTests(unittest.TestCase):
         with patch.dict('os.environ', clear=True):
             self.assertIn('could not be checked', self.ok('status'))
 
+    def test_diff(self):
+        self.start_grading()
+        self.export('quiz1', {'s1': 8, 's2': 9})
+        self.ok('import', 'hw1', 'quiz1')
+        self.ok('build')
+        self.ok('push', '--yes')
+        workbook = self.workbook.read_bytes()
+        self.assertEqual(self.ok('diff').count('No differences.'), 3)
+
+        # everything changes on Canvas
+        uploads, writes = list(self.server.uploads), list(self.server.writes)
+        self.server.users = [user(1, 10), user(2, 10, email='new@example.edu'),
+                             user(3, 10)]
+        self.server.objects['assignments'][100]['points_possible'] = 50.0
+        self.server.objects['assignments'][105] = {
+            'id': 105, 'course_id': 1, 'name': 'Survey', 'published': True}
+        self.server.grades['100'][1]['score'] = 70.0
+        self.assertNotIn('course push', self.ok('status'))
+        output = self.ok('diff')
+
+        self.assertIn('1 student(s) only on Canvas\n  User 3\n', output)
+        self.assertIn('User 2: email s2@example.edu -> new@example.edu', output)
+        self.assertIn('points 50 -> 100', output)
+        self.assertIn('not in the workbook: Survey', output)
+        self.assertIn('hw1  1 changed grade(s)\n  User 1: 70 -> 80\n', output)
+        self.assertNotIn('quiz1', output)
+        self.assertIn('`course push hw1`', output)
+
+        # nothing was changed
+        self.assertEqual(self.workbook.read_bytes(), workbook)
+        self.assertEqual(self.server.uploads, uploads)
+        self.assertEqual(self.server.writes, writes)
+
+        # the suggested command does push this
+        self.ok('push', 'hw1', '--yes')
+        self.assertEqual(self.server.grades['100'][1]['score'], 80)
+
+    def test_diff_of_an_assignment_lists_every_student(self):
+        self.start_grading()
+        self.export('hw1', {'s1': 80})
+        self.ok('import', 'hw1')
+        self.assertIn('hw1 are out of date', self.ok('diff', 'hw1'))
+        self.ok('build')
+        self.server.grades['100'] = {2: {
+            'user_id': 2, 'score': 60.0, 'excused': False,
+            'submission_comments': []}}
+
+        output = self.ok('diff')
+        self.assertIn(
+            'hw1  1 new grade(s), 1 comment(s) to post, 1 grade(s) only on '
+            'Canvas\n`course push hw1`', output)
+        output = self.ok('diff', 'hw1')
+        self.assertIn('  User 1: none -> 80, comment to post\n', output)
+        self.assertIn('  User 2: 60 -> none\n', output)
+        self.assertNotIn('Roster', output)
+        self.assertNotIn('comment', self.ok('diff', 'hw1', '--no-comments'))
+
+        code, output = self.run_cli('diff', 'hw9')
+        self.assertEqual(code, 1)
+        self.assertIn('hw9', output)
+
+    def test_diff_compares_the_rest_after_a_problem(self):
+        self.setup_course()
+        self.fill_in()
+        output = self.ok('diff')
+        self.assertIn('does not weight grades', output)
+        self.assertIn('assignment hw1', output)
+        self.assertIn('No published assignments to compare', output)
+
+        self.ok('init', '--yes')
+        self.assertIn('without grades: hw1, quiz1', self.ok('diff'))
+
+        self.server.objects['assignments'][101]['published'] = True
+        del self.server.objects['assignments'][100]
+        self.server.users = []
+        output = self.ok('diff')
+        self.assertIn('the roster was not compared', output)
+        self.assertIn('the assignments were not compared', output)
+        self.assertIn('the grades of hw1 were not compared', output)
+        self.assertNotIn('the grades of quiz1', output)
+
     def test_script(self):
         self.setup_course()
         self.fill_in()
