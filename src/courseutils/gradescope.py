@@ -6,7 +6,7 @@ one Gradescope assignment. Otherwise, a script (``course script hw1``) can read
 exports with :meth:`GradescopeManager.process_scores` and calculate its own
 scores.
 
-Exports go in ``cm.grading_path``, named by the local assignment id:
+Exports go in the data directory, ``cm.grading_path``, named by the local assignment id:
 
 - ``scores-hw1.csv``: "Download Grades" as CSV
 - ``evaluations-hw1/``: "Export Evaluations", unzipped. Optional: it adds the
@@ -98,7 +98,7 @@ class GradescopeManager:
     ):
         if not grading_path.is_dir():
             raise GradescopeError(
-                f"Gradescope export directory not found: {grading_path}")
+                f"data directory not found: {grading_path}")
 
         self.grading_path = grading_path
         self.db_conn = db_conn

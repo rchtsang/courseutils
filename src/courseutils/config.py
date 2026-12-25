@@ -10,6 +10,7 @@ from typing import Callable
 
 from . import CourseManager
 from .errors import ConfigError, EmptyRosterError
+from .scores import SCRIPTS_DIR
 from .userfile import load_file
 from .workbook import check_not_open
 
@@ -17,7 +18,7 @@ CONFIG_NAME = "course_config.py"
 TEMPLATE_PATH = Path(__file__).parent / "course_config.py.template"
 
 DEFAULT_WORKBOOK = "data.xlsx"
-DEFAULT_EXPORTS = "exports"
+DEFAULT_DATA_DIR = "data"
 
 
 @dataclass(frozen=True)
@@ -27,13 +28,18 @@ class CourseConfig:
     path: Path
     canvas_id: int
     workbook: Path
-    exports: Path
+    data_dir: Path
     configure_policies: Callable[[CourseManager], None] | None
 
     @property
     def root(self) -> Path:
         """The course directory."""
         return self.path.parent
+
+    @property
+    def scripts_dir(self) -> Path:
+        """Where ``course script`` writes scripts."""
+        return self.root / SCRIPTS_DIR
 
     def open(self) -> CourseManager:
         """
@@ -51,7 +57,7 @@ class CourseConfig:
         check_not_open(self.workbook)
         cm = CourseManager(
             self.canvas_id, self.workbook,
-            root=self.root, grading_path=self.exports)
+            root=self.root, grading_path=self.data_dir)
         try:
             if self.configure_policies is not None:
                 self.configure_policies(cm)
@@ -67,7 +73,7 @@ def find_config(directory: Path | None = None) -> Path:
 
     >>> from courseutils.example import example_course
     >>> cm = example_course()
-    >>> find_config(cm.root / "exports").name
+    >>> find_config(cm.root / "data").name
     'course_config.py'
 
     :param directory:  where to start; defaults to the current directory.
@@ -104,12 +110,17 @@ def load_config(path: Path) -> CourseConfig:
         raise ConfigError(f"config file not found: {path}")
     module = load_file(path, "course_config", ConfigError)
 
+    if hasattr(module, "EXPORTS"):
+        # ignoring it would only show up later, as missing scores
+        raise ConfigError(
+            f"{path}: EXPORTS is now called DATA_DIR, and \"data\" by default; "
+            "rename it here, and the directory if you like")
     canvas_id = getattr(module, "CANVAS_ID", None)
     if type(canvas_id) is not int:
         raise ConfigError(f"{path}: CANVAS_ID must be a number: {canvas_id!r}")
     paths = {}
     for name, default in (
-        ("WORKBOOK", DEFAULT_WORKBOOK), ("EXPORTS", DEFAULT_EXPORTS),
+        ("WORKBOOK", DEFAULT_WORKBOOK), ("DATA_DIR", DEFAULT_DATA_DIR),
     ):
         value = getattr(module, name, default)
         if not isinstance(value, (str, Path)):
@@ -122,7 +133,7 @@ def load_config(path: Path) -> CourseConfig:
         path=path,
         canvas_id=canvas_id,
         workbook=paths["WORKBOOK"],
-        exports=paths["EXPORTS"],
+        data_dir=paths["DATA_DIR"],
         configure_policies=configure_policies,
     )
 
@@ -147,8 +158,9 @@ def setup_course(directory: Path, canvas_id: int) -> SetupResult:
     Create a course directory from a Canvas course, which is only read.
 
     Writes the config file and a workbook with the course's sections and
-    roster. Safe to repeat: an existing config file is kept, and in an
-    existing workbook only students and missing section ids are updated (see
+    roster, and creates the data and scripts directories. Safe to repeat: an
+    existing config file is kept, and in an existing workbook only students
+    and missing section ids are updated (see
     :meth:`CanvasManager.pull_sections` and ``pull_students``). Nothing is
     written if Canvas cannot be read.
 
@@ -166,15 +178,17 @@ def setup_course(directory: Path, canvas_id: int) -> SetupResult:
                 f"{path} is for Canvas course {config.canvas_id}, not "
                 f"{canvas_id}; use another directory"
             )
-        workbook, exports = config.workbook, config.exports
+        workbook, data_dir = config.workbook, config.data_dir
     else:
         created.append(path)
         workbook = directory / DEFAULT_WORKBOOK
-        exports = directory / DEFAULT_EXPORTS
-    created += [item for item in (workbook, exports) if not item.exists()]
+        data_dir = directory / DEFAULT_DATA_DIR
+    scripts_dir = directory / SCRIPTS_DIR
+    created += [
+        item for item in (workbook, data_dir, scripts_dir) if not item.exists()]
 
     check_not_open(workbook)
-    cm = CourseManager(canvas_id, workbook, root=directory, grading_path=exports)
+    cm = CourseManager(canvas_id, workbook, root=directory, grading_path=data_dir)
     try:
         skipped = cm.canvas.pull_sections()
         roster_problem = None
@@ -183,7 +197,8 @@ def setup_course(directory: Path, canvas_id: int) -> SetupResult:
         except EmptyRosterError as error:
             roster_problem = str(error)
 
-        exports.mkdir(parents=True, exist_ok=True)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        scripts_dir.mkdir(exist_ok=True)
         if path in created:
             path.write_text(
                 _config_text(canvas_id, cm.canvas.course.name), encoding="utf-8")

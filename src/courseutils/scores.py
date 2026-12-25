@@ -123,6 +123,8 @@ if TYPE_CHECKING:
     from . import CourseManager
 
 STATUSES = ("Graded", "Ungraded", "Missing")
+# in the course directory
+SCRIPTS_DIR = "scripts"
 SCRIPT_TEMPLATE_PATH = Path(__file__).parent / "scores_script.py.template"
 
 
@@ -407,7 +409,7 @@ def import_scores(
 
 def script_path(root: Path, assignment_id: str) -> Path:
     """Return where the script with an assignment's scores belongs."""
-    return Path(root).resolve() / "scripts" / f"scores_{assignment_id}.py"
+    return Path(root).resolve() / SCRIPTS_DIR / f"scores_{assignment_id}.py"
 
 
 def run_script(cm: "CourseManager", assignment_id: str) -> list[str]:

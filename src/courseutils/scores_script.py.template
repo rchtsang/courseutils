@@ -39,7 +39,7 @@ def build_records(cm: CourseManager) -> list[dict]:
 
     Useful here:
 
-    - cm.root and cm.grading_path: the course and exports directories
+    - cm.root and cm.grading_path: the course and data directories
     - cm.get_rows(Student): the roster, with sid, email, name and status
       (enrolled, audit or dropped)
     - cm.db_conn: everything in the workbook, as a sqlite3 connection

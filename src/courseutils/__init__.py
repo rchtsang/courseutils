@@ -124,7 +124,8 @@ class CourseManager:
         :param course_id:     Canvas course identifier
         :param path:          course workbook (``.xlsx``)
         :param root:          base path for course files
-        :param grading_path:  Gradescope export directory
+        :param grading_path:  directory for files with student data, such as
+            Gradescope exports; defaults to ``data`` in ``root``
         """
         path = Path(path)
         if path.suffix.lower() != ".xlsx":
@@ -138,7 +139,7 @@ class CourseManager:
         self.path = path
         self.root = Path.cwd() if not root else root
         self.grading_path = grading_path if grading_path \
-            else self.root / "exports"
+            else self.root / "data"
         self.workbook = CourseWorkbook.load(self.path)
         self.db_conn = self.workbook.conn
         self._canvas = None
@@ -274,7 +275,7 @@ class CourseManager:
 
         Its script (``scripts/scores_<id>.py``) is used if there is one, since
         it may itself read the export. Otherwise ``scores-<id>.csv`` in the
-        exports directory is.
+        data directory is.
 
         >>> from courseutils.example import example_course
         >>> cm = example_course()

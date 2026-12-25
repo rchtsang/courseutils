@@ -18,6 +18,7 @@ What belongs where:
 
 from datetime import timedelta
 
+from courseutils import CourseManager
 from courseutils.policy import (
     Adjustment,
     AdjustmentPolicy,
@@ -43,10 +44,13 @@ CANVAS_ID = __CANVAS_ID__
 #   data.xlsx.unsaved  only if the workbook could not be saved
 WORKBOOK = "data.xlsx"
 
-# Directory holding Gradescope exports. For an assignment with id hw1:
-#   exports/scores-hw1.csv     "Download Grades" as CSV
-#   exports/evaluations-hw1/   "Export Evaluations", unzipped
-EXPORTS = "exports"
+# Directory for files with students' personal data, so keep it private: do not
+# share or commit it. The workbook has such data too. Gradescope exports are
+# read from here. For an assignment with id hw1:
+#   data/scores-hw1.csv     "Download Grades" as CSV
+#   data/evaluations-hw1/   "Export Evaluations", unzipped
+# Your own scripts can read other files from it, as cm.grading_path.
+DATA_DIR = "data"
 
 
 # ---------------------------------------------------------------------------
@@ -65,7 +69,7 @@ def late_penalty(score: float, lateness: timedelta) -> float:
     return score * (1 - min(0.2 * days, 0.5))
 
 
-def configure_policies(cm):
+def configure_policies(cm: CourseManager) -> None:
     """
     Register the policies that turn imported scores into final grades.
 

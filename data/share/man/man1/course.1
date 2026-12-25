@@ -55,7 +55,7 @@ Adapt the policies in
 .B course init
 .PP
 Then, for each assignment, save its Gradescope export in
-.I exports
+.I data
 (see
 .BR FILES )
 and run:
@@ -221,10 +221,14 @@ Written instead of the workbook if that cannot be saved, for example because it
 was changed meanwhile.
 Rename it to end in .xlsx to open it.
 .TP
-.I exports/scores\-ID.csv
+.I data/
+Files with students' personal data, so do not share or commit it.
+The workbook has such data too.
+.TP
+.I data/scores\-ID.csv
 Gradescope's "Download Grades" as CSV, for the assignment with that id.
 .TP
-.I exports/evaluations\-ID/
+.I data/evaluations\-ID/
 Gradescope's "Export Evaluations", unzipped.
 Optional; it adds the graders' comments.
 .TP

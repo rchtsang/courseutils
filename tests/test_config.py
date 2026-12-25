@@ -29,7 +29,7 @@ class ConfigTests(unittest.TestCase):
         self.addCleanup(cm.close)
         self.assertEqual(cm.course_id, 12)
         self.assertEqual(cm.root, self.root)
-        self.assertEqual(cm.grading_path, self.root / "exports")
+        self.assertEqual(cm.grading_path, self.root / "data")
         self.assertEqual([policy.id for policy in cm._policies], ["drops"])
 
     def test_template_examples_are_valid(self):
@@ -64,9 +64,9 @@ class ConfigTests(unittest.TestCase):
 
     def test_config_found_from_subdirectory(self):
         self.path.write_text("CANVAS_ID = 1\n")
-        (self.root / "exports").mkdir()
+        (self.root / "data").mkdir()
 
-        self.assertEqual(find_config(self.root / "exports"), self.path)
+        self.assertEqual(find_config(self.root / "data"), self.path)
 
     def test_config_imports_modules_next_to_it(self):
         (self.root / "my_course_values.py").write_text("ID = 40 + 2\n")
@@ -82,6 +82,7 @@ class ConfigTests(unittest.TestCase):
             "x = (\n": r"config\.py:1: ",
             "CANVAS_ID = '12'\n": "CANVAS_ID must be a number",
             "CANVAS_ID = 1\nWORKBOOK = 3\n": "WORKBOOK must be a path",
+            "CANVAS_ID = 1\nEXPORTS = 'exports'\n": "now called DATA_DIR",
             "CANVAS_ID = 1\nconfigure_policies = 3\n": "must be a function",
         }.items():
             with self.subTest(source):

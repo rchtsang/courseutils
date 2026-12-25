@@ -123,7 +123,9 @@ def setup(
     with error_console.status("Reading Canvas"):
         result = setup_course(directory, canvas_id)
     config = result.config
-    for path in (config.path, config.workbook, config.exports):
+    for path in (
+        config.path, config.workbook, config.data_dir, config.scripts_dir,
+    ):
         if path in result.created:
             console.print(f"[green]created[/]  {escape(str(path))}")
         elif path == config.workbook:

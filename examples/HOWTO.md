@@ -27,7 +27,8 @@ course setup cpe487 --canvas-id 12345678
 cpe487/
 ├── course_config.py   # Canvas course ID, paths, policies
 ├── data.xlsx          # course data, with a sheet for each assignment
-└── exports/           # Gradescope exports go here
+├── data/              # files with students' personal data, e.g. Gradescope exports
+└── scripts/           # score scripts, see step 5
 ```
 
 Canvas (always `https://sit.instructure.com`) is only read, not changed:
@@ -202,13 +203,13 @@ Download from Gradescope and name the files with the local assignment ID:
 
 | Gradescope export        | Save as                                       |
 |--------------------------|-----------------------------------------------|
-| "Download Grades" CSV    | `exports/scores-<id>.csv`                     |
-| "Export Evaluations" zip | unzip to `exports/evaluations-<id>/` (one `<q>_<title>.csv` per question). Optional: without it there are no grader comments. |
+| "Download Grades" CSV    | `data/scores-<id>.csv`                        |
+| "Export Evaluations" zip | unzip to `data/evaluations-<id>/` (one `<q>_<title>.csv` per question). Optional: without it there are no grader comments. |
 
 ```
 course/
 ├── data.xlsx
-└── exports/
+└── data/
     ├── scores-hw0.csv
     └── evaluations-hw0/
         ├── 1_Problem_1.csv

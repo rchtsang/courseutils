@@ -34,7 +34,7 @@ class GradescopeImportTests(unittest.TestCase):
         self.tempdir = tempfile.TemporaryDirectory()
         root = Path(self.tempdir.name)
         self.course = CourseManager(1, root / "course.xlsx", root=root)
-        (root / "exports").mkdir()
+        (root / "data").mkdir()
         self.course.db_conn.executemany("""
             INSERT INTO students
               (sid, canvas_id, sortable_name, name, email, section_id,
@@ -50,7 +50,7 @@ class GradescopeImportTests(unittest.TestCase):
             VALUES ('quiz1', 1, 1, 'Quiz 1', 'quiz', 5)
         """)
 
-        exports = root / "exports"
+        exports = root / "data"
         write_csv(exports / "scores-quiz1.csv", SCORES_HEADER, [
             ["S One", "s1", "s1@example.edu", "", "4", "4", "5", "Graded",
              "101", "2026-01-01 10:00:00 -0500", "0:00:00", "1", "1"],
@@ -84,7 +84,7 @@ class GradescopeImportTests(unittest.TestCase):
             {s.sid for s in self.course.get_rows(Submission)}, {'s1', 's2'})
 
     def test_legacy_first_last_name_scores_export(self):
-        exports = Path(self.tempdir.name) / "exports"
+        exports = Path(self.tempdir.name) / "data"
         write_csv(exports / "scores-quiz1.csv", [
             "First Name", "Last Name", *SCORES_HEADER[1:],
         ], [
@@ -100,7 +100,7 @@ class GradescopeImportTests(unittest.TestCase):
         )
 
     def test_evaluation_for_unknown_question_raises_clear_error(self):
-        exports = Path(self.tempdir.name) / "exports"
+        exports = Path(self.tempdir.name) / "data"
         write_csv(exports / "evaluations-quiz1" / "2_Extra.csv", EVAL_HEADER, [])
 
         with self.assertRaisesRegex(ValueError, r"2_Extra\.csv -> 2"):
@@ -108,7 +108,7 @@ class GradescopeImportTests(unittest.TestCase):
         self.assertEqual(self.course.get_rows(Submission), [])
 
     def test_external_submissions(self):
-        exports = Path(self.tempdir.name) / "exports"
+        exports = Path(self.tempdir.name) / "data"
         rows = [
             [name, sid, f"{sid}@example.edu", "", "3", "3", "5", "Graded",
              "external", "", "0:00:00", "", ""]
@@ -124,7 +124,7 @@ class GradescopeImportTests(unittest.TestCase):
         )
 
     def test_group_submission_shares_submission_id(self):
-        exports = Path(self.tempdir.name) / "exports"
+        exports = Path(self.tempdir.name) / "data"
         rows = [
             [name, sid, f"{sid}@example.edu", "", "4", "4", "5", "Graded",
              "555", "2026-01-01 10:00:00 -0500", "0:00:00", "1", "1"]
@@ -141,7 +141,7 @@ class GradescopeImportTests(unittest.TestCase):
         )
 
     def test_rows_shorter_than_header(self):
-        exports = Path(self.tempdir.name) / "exports"
+        exports = Path(self.tempdir.name) / "data"
         write_csv(exports / "scores-quiz1.csv", SCORES_HEADER, [
             ["S One", "s1", "s1@example.edu", "", "", "", "5", "Missing"],
         ])
@@ -166,7 +166,7 @@ class GradescopeImportTests(unittest.TestCase):
             's1', 'quiz1', '1', 4.0, "line one\nline two"))
 
     def test_question_scores_without_evaluations(self):
-        exports = Path(self.tempdir.name) / "exports"
+        exports = Path(self.tempdir.name) / "data"
         shutil.rmtree(exports / "evaluations-quiz1")
 
         self.load()

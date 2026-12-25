@@ -68,7 +68,7 @@ def example_course() -> CourseManager:
             cm.import_scores(assignment_id, [
                 score_record(sid, score)
                 for (sid, *_), score in zip(_STUDENTS, scores)])
-    _write_exports(root / "exports")
+    _write_exports(root / "data")
 
     cm = load_config(root / CONFIG_NAME).open()
     weakref.finalize(cm, _remove, cm.db_conn, root)

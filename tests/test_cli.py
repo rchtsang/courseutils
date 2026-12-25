@@ -191,7 +191,9 @@ class CliTests(unittest.TestCase):
         self.assertEqual(
             self.rows("SELECT sid, section_id, lab_section_id FROM students"),
             [('s1', 10, 20), ('s2', 10, None)])
-        self.assertTrue((self.course / 'exports').is_dir())
+        self.assertTrue((self.course / 'data').is_dir())
+        self.assertTrue((self.course / 'scripts').is_dir())
+        self.assertEqual(output.count('created'), 4)
         self.assertEqual(load_config(self.course / CONFIG_NAME).canvas_id, 1)
 
     def test_setup_again_updates_the_roster(self):
@@ -456,7 +458,7 @@ class CliTests(unittest.TestCase):
         self.export('hw1', {'s1': 80, 's2': 90})
 
     def export(self, id, scores_by_sid):
-        write_csv(self.course / 'exports' / f'scores-{id}.csv', SCORES_HEADER, [
+        write_csv(self.course / 'data' / f'scores-{id}.csv', SCORES_HEADER, [
             [sid, sid, f'{sid}@example.edu', '', '4', score, '100', 'Graded',
              '1', '', '0:00:00', '1', '1']
             for sid, score in scores_by_sid.items()])
