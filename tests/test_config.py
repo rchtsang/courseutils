@@ -22,7 +22,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_template(self):
         self.path.write_text(_config_text(12, 'A "quoted\\" name """ x'))
-        CourseManager(12, self.root / "data.xlsx").save()
+        CourseManager(12, self.root / "data" / "data.xlsx").save()
 
         cm = load_config(self.path).open()
 
@@ -43,7 +43,7 @@ class ConfigTests(unittest.TestCase):
             if not line.strip().startswith("#")
             and "cm.add_operation(" not in line and '"reason": "medical"' not in line)
         self.path.write_text(text[:start] + body)
-        CourseManager(12, self.root / "data.xlsx").save()
+        CourseManager(12, self.root / "data" / "data.xlsx").save()
 
         cm = load_config(self.path).open()
 
@@ -52,8 +52,8 @@ class ConfigTests(unittest.TestCase):
         cm.build_grades()
 
     def test_setup_sheets_are_marked(self):
-        CourseManager(12, self.root / "data.xlsx").save()
-        wb = openpyxl.load_workbook(self.root / "data.xlsx")
+        CourseManager(12, self.root / "data" / "data.xlsx").save()
+        wb = openpyxl.load_workbook(self.root / "data" / "data.xlsx")
         green = [
             ws.title for ws in wb if ws.sheet_properties.tabColor
             and ws.sheet_properties.tabColor.rgb.endswith("70AD47")]
@@ -67,6 +67,18 @@ class ConfigTests(unittest.TestCase):
         (self.root / "data").mkdir()
 
         self.assertEqual(find_config(self.root / "data"), self.path)
+
+    def test_workbook_path(self):
+        for source, expected in {
+            "": "data/data.xlsx",
+            "DATA_DIR = 'private'\n": "private/data.xlsx",
+            # as in configs from before it was in the data directory
+            "WORKBOOK = 'data.xlsx'\n": "data.xlsx",
+        }.items():
+            with self.subTest(source):
+                self.path.write_text("CANVAS_ID = 1\n" + source)
+                self.assertEqual(
+                    load_config(self.path).workbook, self.root / expected)
 
     def test_config_imports_modules_next_to_it(self):
         (self.root / "my_course_values.py").write_text("ID = 40 + 2\n")

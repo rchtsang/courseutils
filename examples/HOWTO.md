@@ -1,7 +1,7 @@
 # courseutils HOWTO
 
 A term's workflow, step by step. Each stage lists the command, what it does,
-and what the course workbook (`data.xlsx`) and course directory should
+and what the course workbook (`data/data.xlsx`) and course directory should
 contain afterwards.
 
 > **Saving.** `CourseManager` reads the workbook into an in-memory SQLite
@@ -26,8 +26,8 @@ course setup cpe487 --canvas-id 12345678
 ```
 cpe487/
 ├── course_config.py   # Canvas course ID, paths, policies
-├── data.xlsx          # course data, with a sheet for each assignment
-├── data/              # files with students' personal data, e.g. Gradescope exports
+├── data/              # everything with students' personal data; keep it private
+│   └── data.xlsx      # the workbook, with a sheet for each assignment
 └── scripts/           # score scripts, see step 5
 ```
 
@@ -63,8 +63,8 @@ Run it whenever enrollment changes. It lists what changed:
 1. In `course_config.py`, adapt `configure_policies`. The comments there
    explain every setting (see also [step 4](#4-configure-grading-policies)).
    It is ordinary Python, run each time the course is opened.
-2. In `data.xlsx`, fill in two of the **green sheets**, leaving `canvas_id`
-   blank. The note on each column header explains it.
+2. In `data/data.xlsx`, fill in two of the **green sheets**, leaving
+   `canvas_id` blank. The note on each column header explains it.
    - `assignment_groups`: one row per assignment `type`, with its `weight` in
      percent. **The weights must add up to 100.**
    - `assignments`:
@@ -137,8 +137,8 @@ cm = load_config(find_config()).open()
 - `find_config` looks in the current directory and its parents.
 - `open` loads the workbook and registers the policies. Canvas and Gradescope
   aren't contacted yet: `cm.canvas` and `cm.gradescope` connect on first use.
-- Without a config file, use `CourseManager(canvas_id, Path("data.xlsx"))`
-  and register the policies yourself.
+- Without a config file, use
+  `CourseManager(canvas_id, Path("data/data.xlsx"))` and register the policies yourself.
 
 The two commands above are `cm.canvas.pull_sections()`,
 `cm.canvas.pull_students()`, `cm.canvas.enable_assignment_group_weights()` and
@@ -149,7 +149,7 @@ return the changes.
 
 ```sh
 course migrate               # the current course's workbook
-course migrate data.xlsx     # any workbook
+course migrate old.xlsx      # any workbook
 course migrate course.db     # sqlite, courseutils < 0.4: creates course.xlsx
 ```
 
@@ -208,8 +208,8 @@ Download from Gradescope and name the files with the local assignment ID:
 
 ```
 course/
-├── data.xlsx
 └── data/
+    ├── data.xlsx
     ├── scores-hw0.csv
     └── evaluations-hw0/
         ├── 1_Problem_1.csv

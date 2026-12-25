@@ -50,7 +50,7 @@ def example_course() -> CourseManager:
     """Create the example course and open it. See :mod:`courseutils.example`."""
     root = Path(tempfile.mkdtemp(prefix="courseutils-example-"))
     (root / CONFIG_NAME).write_text("CANVAS_ID = 1\n", encoding="utf-8")
-    with CourseManager(1, root / "data.xlsx", root=root) as cm:
+    with CourseManager(1, root / "data" / "data.xlsx", root=root) as cm:
         cm.db_conn.executemany(
             "INSERT INTO students VALUES (?, ?, ?, ?, ?, NULL, NULL, 'enrolled')",
             [(sid, int(sid), f"{last}, {first}", f"{first} {last}",

@@ -146,10 +146,13 @@ def setup(
     if config.path not in result.created:
         with open_course(config.root):
             return
+    workbook = config.workbook
+    if workbook.is_relative_to(config.root):
+        workbook = workbook.relative_to(config.root)
     console.print(
         "\nNext:\n"
         f"1. Adapt the policies in {escape(config.path.name)}.\n"
-        f"2. In {escape(config.workbook.name)}, fill in the green sheets "
+        f"2. In {escape(str(workbook))}, fill in the green sheets "
         "assignments and assignment_groups. The notes on the column headers "
         "explain them. Section times and locations are optional.\n"
         f"3. Close the workbook, then run `course init` in "

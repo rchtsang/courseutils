@@ -45,7 +45,7 @@ or sent to Canvas.
 .TP
 2. Fill in the workbook
 In
-.IR data.xlsx ,
+.IR data/data.xlsx ,
 list the assignments and the weights of their types, which must add up to 100.
 The notes on the column headers explain them.
 Adapt the policies in
@@ -210,20 +210,19 @@ The Canvas course id, paths and grading policies.
 It is Python, run by every command.
 Its comments explain each setting.
 .TP
-.I data.xlsx
+.I data/
+Files with students' personal data, so do not share or commit it.
+.TP
+.I data/data.xlsx
 The workbook.
 .TP
-.I data.xlsx.bak
+.I data/data.xlsx.bak
 The workbook before the last save.
 .TP
-.I data.xlsx.unsaved
+.I data/data.xlsx.unsaved
 Written instead of the workbook if that cannot be saved, for example because it
 was changed meanwhile.
 Rename it to end in .xlsx to open it.
-.TP
-.I data/
-Files with students' personal data, so do not share or commit it.
-The workbook has such data too.
 .TP
 .I data/scores\-ID.csv
 Gradescope's "Download Grades" as CSV, for the assignment with that id.

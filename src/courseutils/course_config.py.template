@@ -38,19 +38,19 @@ from courseutils.policy import (
 # another term: run `course setup` again in a new directory instead.
 CANVAS_ID = __CANVAS_ID__
 
-# The course workbook. Relative paths are relative to this file; absolute
-# paths and "~" work too. Next to it, courseutils creates
-#   data.xlsx.bak      the version before the last save
-#   data.xlsx.unsaved  only if the workbook could not be saved
-WORKBOOK = "data.xlsx"
-
 # Directory for files with students' personal data, so keep it private: do not
-# share or commit it. The workbook has such data too. Gradescope exports are
-# read from here. For an assignment with id hw1:
+# share or commit it. Gradescope exports are read from here. For an assignment
+# with id hw1:
 #   data/scores-hw1.csv     "Download Grades" as CSV
 #   data/evaluations-hw1/   "Export Evaluations", unzipped
 # Your own scripts can read other files from it, as cm.grading_path.
+# Relative paths are relative to this file; absolute paths and "~" work too.
 DATA_DIR = "data"
+
+# The course workbook. Next to it, courseutils creates
+#   data.xlsx.bak      the version before the last save
+#   data.xlsx.unsaved  only if the workbook could not be saved
+WORKBOOK = f"{DATA_DIR}/data.xlsx"
 
 
 # ---------------------------------------------------------------------------

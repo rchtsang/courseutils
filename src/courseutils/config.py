@@ -17,8 +17,9 @@ from .workbook import check_not_open
 CONFIG_NAME = "course_config.py"
 TEMPLATE_PATH = Path(__file__).parent / "course_config.py.template"
 
-DEFAULT_WORKBOOK = "data.xlsx"
 DEFAULT_DATA_DIR = "data"
+# in the data directory
+DEFAULT_WORKBOOK_NAME = "data.xlsx"
 
 
 @dataclass(frozen=True)
@@ -118,22 +119,23 @@ def load_config(path: Path) -> CourseConfig:
     canvas_id = getattr(module, "CANVAS_ID", None)
     if type(canvas_id) is not int:
         raise ConfigError(f"{path}: CANVAS_ID must be a number: {canvas_id!r}")
-    paths = {}
-    for name, default in (
-        ("WORKBOOK", DEFAULT_WORKBOOK), ("DATA_DIR", DEFAULT_DATA_DIR),
-    ):
+
+    def read_path(name: str, default: str | Path) -> Path:
         value = getattr(module, name, default)
         if not isinstance(value, (str, Path)):
             raise ConfigError(f"{path}: {name} must be a path: {value!r}")
-        paths[name] = path.parent / Path(value).expanduser()
+        return path.parent / Path(value).expanduser()
+
+    data_dir = read_path("DATA_DIR", DEFAULT_DATA_DIR)
+    workbook = read_path("WORKBOOK", data_dir / DEFAULT_WORKBOOK_NAME)
     configure_policies = getattr(module, "configure_policies", None)
     if configure_policies is not None and not callable(configure_policies):
         raise ConfigError(f"{path}: configure_policies must be a function")
     return CourseConfig(
         path=path,
         canvas_id=canvas_id,
-        workbook=paths["WORKBOOK"],
-        data_dir=paths["DATA_DIR"],
+        workbook=workbook,
+        data_dir=data_dir,
         configure_policies=configure_policies,
     )
 
@@ -181,8 +183,8 @@ def setup_course(directory: Path, canvas_id: int) -> SetupResult:
         workbook, data_dir = config.workbook, config.data_dir
     else:
         created.append(path)
-        workbook = directory / DEFAULT_WORKBOOK
         data_dir = directory / DEFAULT_DATA_DIR
+        workbook = data_dir / DEFAULT_WORKBOOK_NAME
     scripts_dir = directory / SCRIPTS_DIR
     created += [
         item for item in (workbook, data_dir, scripts_dir) if not item.exists()]

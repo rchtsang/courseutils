@@ -116,7 +116,7 @@ class CliTests(unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.root)
         self.course = self.root / 'cpe487'
-        self.workbook = self.course / 'data.xlsx'
+        self.workbook = self.course / 'data' / 'data.xlsx'
 
         self.server = FakeCanvasServer()
 
@@ -194,6 +194,8 @@ class CliTests(unittest.TestCase):
         self.assertTrue((self.course / 'data').is_dir())
         self.assertTrue((self.course / 'scripts').is_dir())
         self.assertEqual(output.count('created'), 4)
+        self.assertIn('In data/data.xlsx, fill in', output)
+        self.assertEqual(list(self.course.rglob('*.xlsx')), [self.workbook])
         self.assertEqual(load_config(self.course / CONFIG_NAME).canvas_id, 1)
 
     def test_setup_again_updates_the_roster(self):
@@ -317,7 +319,7 @@ class CliTests(unittest.TestCase):
         self.fill_in()
         before = self.workbook.read_bytes()
         for name in ('~$data.xlsx', '.~lock.data.xlsx#'):
-            lock = self.course / name
+            lock = self.workbook.with_name(name)
             lock.touch()
             for command in (['init', '--yes'], ['status'], ['pull'],
                             ['setup', '.', '--canvas-id', '1']):
