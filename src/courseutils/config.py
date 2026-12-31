@@ -4,6 +4,7 @@
 time the course is opened, so its values may be computed.
 """
 
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -16,6 +17,8 @@ from .workbook import check_not_open
 
 CONFIG_NAME = "course_config.py"
 TEMPLATE_PATH = Path(__file__).parent / "course_config.py.template"
+README_TEMPLATE_PATH = Path(__file__).parent / "README.md.template"
+GITIGNORE_TEMPLATE_PATH = Path(__file__).parent / "gitignore.template"
 
 DEFAULT_DATA_DIR = "data"
 # in the data directory
@@ -145,8 +148,12 @@ class SetupResult:
     """What :func:`setup_course` did."""
 
     config: CourseConfig
+    # files written from a template: the config file, README.md, .gitignore
+    text_files: list[Path]
     # files and directories that did not exist before
     created: list[Path]
+    # text files that were replaced; the previous ones end in .bak
+    overwritten: list[Path]
     # rows now in each of the sections, lab_sections and students sheets
     counts: dict[str, int]
     # names of Canvas sections that are not in the workbook
@@ -155,24 +162,30 @@ class SetupResult:
     roster_problem: str | None
 
 
-def setup_course(directory: Path, canvas_id: int) -> SetupResult:
+def setup_course(
+    directory: Path, canvas_id: int, overwrite: bool = False,
+) -> SetupResult:
     """
     Create a course directory from a Canvas course, which is only read.
 
-    Writes the config file and a workbook with the course's sections and
-    roster, and creates the data and scripts directories. Safe to repeat: an
-    existing config file is kept, and in an existing workbook only students
-    and missing section ids are updated (see
+    Writes the config file, README.md, .gitignore and a workbook with the
+    course's sections and roster, and creates the data and scripts
+    directories. Safe to repeat: existing text files are kept, and in an
+    existing workbook only students and missing section ids are updated (see
     :meth:`CanvasManager.pull_sections` and ``pull_students``). Nothing is
     written if Canvas cannot be read.
 
     :param directory:  course directory, created if needed
     :param canvas_id:  Canvas course id
-    :raises ConfigError: if the directory is set up for another course
+    :param overwrite:  replace existing text files with new ones, keeping the
+        previous ones as ``<name>.bak``. The workbook is never replaced.
+    :raises ConfigError: if the directory is set up for another course, or
+        overwriting its config file would lose track of the workbook
     """
     directory = Path(directory).resolve()
     path = directory / CONFIG_NAME
-    created = []
+    default_data_dir = directory / DEFAULT_DATA_DIR
+    default_paths = default_data_dir / DEFAULT_WORKBOOK_NAME, default_data_dir
     if path.exists():
         config = load_config(path)
         if config.canvas_id != canvas_id:
@@ -181,13 +194,20 @@ def setup_course(directory: Path, canvas_id: int) -> SetupResult:
                 f"{canvas_id}; use another directory"
             )
         workbook, data_dir = config.workbook, config.data_dir
+        if overwrite and (workbook, data_dir) != default_paths:
+            raise ConfigError(
+                f"{path} has its own DATA_DIR or WORKBOOK, which overwriting "
+                "it would reset, so nothing was changed. To replace only "
+                "README.md or .gitignore, delete them and run `course setup` "
+                "without --overwrite")
     else:
-        created.append(path)
-        data_dir = directory / DEFAULT_DATA_DIR
-        workbook = data_dir / DEFAULT_WORKBOOK_NAME
+        workbook, data_dir = default_paths
     scripts_dir = directory / SCRIPTS_DIR
-    created += [
-        item for item in (workbook, data_dir, scripts_dir) if not item.exists()]
+    text_files = [path, directory / "README.md", directory / ".gitignore"]
+    created = [
+        item for item in (*text_files, workbook, data_dir, scripts_dir)
+        if not item.exists()]
+    overwritten = []
 
     check_not_open(workbook)
     cm = CourseManager(canvas_id, workbook, root=directory, grading_path=data_dir)
@@ -201,9 +221,19 @@ def setup_course(directory: Path, canvas_id: int) -> SetupResult:
 
         data_dir.mkdir(parents=True, exist_ok=True)
         scripts_dir.mkdir(exist_ok=True)
-        if path in created:
-            path.write_text(
-                _config_text(canvas_id, cm.canvas.course.name), encoding="utf-8")
+        name = cm.canvas.course.name
+        texts = (
+            _config_text(canvas_id, name), _readme_text(name),
+            GITIGNORE_TEMPLATE_PATH.read_text(encoding="utf-8"))
+        for file, text in zip(text_files, texts, strict=True):
+            data = text.encode("utf-8")
+            if file not in created:
+                # an unchanged file must not replace an earlier .bak
+                if not overwrite or file.read_bytes() == data:
+                    continue
+                shutil.copy2(file, file.with_name(file.name + ".bak"))
+                overwritten.append(file)
+            file.write_bytes(data)
         cm.save()
         counts = {
             table: cm.db_conn.execute(
@@ -213,7 +243,8 @@ def setup_course(directory: Path, canvas_id: int) -> SetupResult:
     finally:
         cm.close()
     return SetupResult(
-        load_config(path), created, counts, skipped, roster_problem)
+        load_config(path), text_files, created, overwritten, counts, skipped,
+        roster_problem)
 
 
 def _config_text(canvas_id: int, course_name: str) -> str:
@@ -224,3 +255,8 @@ def _config_text(canvas_id: int, course_name: str) -> str:
         .replace("__CANVAS_ID__", str(canvas_id))
         .replace("__COURSE_NAME__", name)
     )
+
+
+def _readme_text(course_name: str) -> str:
+    return README_TEMPLATE_PATH.read_text(encoding="utf-8").replace(
+        "__COURSE_NAME__", " ".join(course_name.split()))

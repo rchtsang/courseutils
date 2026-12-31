@@ -115,21 +115,33 @@ def setup(
     canvas_id: Annotated[int, typer.Option(
         help="The number in the course's Canvas URL.",
     )],
+    overwrite: Annotated[bool, typer.Option(
+        "--overwrite",
+        help="Replace an existing config file, README.md and .gitignore with "
+        "new ones. The previous ones are kept, with .bak added to their "
+        "names. The workbook is never replaced.")] = False,
 ):
     """
-    Create a course directory: a config file, and a workbook with the roster.
+    Create a course directory: a config file, a README, a .gitignore, and a
+    workbook with the roster.
 
     Sections and students are read from Canvas, which is not changed. Use
-    `course pull` to update them later.
+    `course pull` to update them later. In an existing course, files that are
+    missing are added, the others are kept, and the roster is updated.
     """
     with error_console.status("Reading Canvas"):
-        result = setup_course(directory, canvas_id)
+        result = setup_course(directory, canvas_id, overwrite)
     config = result.config
     for path in (
-        config.path, config.workbook, config.data_dir, config.scripts_dir,
+        *result.text_files, config.workbook, config.data_dir,
+        config.scripts_dir,
     ):
         if path in result.created:
             console.print(f"[green]created[/]  {escape(str(path))}")
+        elif path in result.overwritten:
+            console.print(
+                f"[yellow]replaced[/] {escape(str(path))}, "
+                f"previous one in {escape(path.name)}.bak")
         elif path == config.workbook:
             console.print(f"[green]updated[/]  {escape(str(path))}")
         else:

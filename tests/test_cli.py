@@ -193,7 +193,14 @@ class CliTests(unittest.TestCase):
             [('s1', 10, 20), ('s2', 10, None)])
         self.assertTrue((self.course / 'data').is_dir())
         self.assertTrue((self.course / 'scripts').is_dir())
-        self.assertEqual(output.count('created'), 4)
+        self.assertEqual(output.count('created'), 6)
+        self.assertEqual(
+            (self.course / '.gitignore').read_text(),
+            '**/.DS_Store\n**/__pycache__/\n**/__marimo__/\n')
+        readme = (self.course / 'README.md').read_text()
+        self.assertTrue(readme.startswith('# CPE "487" \\ Pointers\n'), readme)
+        self.assertIn('## required software', readme)
+        self.assertIn('github.com/rchtsang/courseutils', readme)
         self.assertIn('In data/data.xlsx, fill in', output)
         self.assertEqual(list(self.course.rglob('*.xlsx')), [self.workbook])
         self.assertEqual(load_config(self.course / CONFIG_NAME).canvas_id, 1)
@@ -217,6 +224,55 @@ class CliTests(unittest.TestCase):
         code, output = self.run_cli('setup', '.', '--canvas-id', '2')
         self.assertEqual(code, 1)
         self.assertIn('is for Canvas course 1, not 2', output)
+
+    def test_setup_overwrites_only_if_asked(self):
+        self.setup_course()
+        self.fill_in()
+        files = [self.course / name for name in (
+            CONFIG_NAME, 'README.md', '.gitignore')]
+        generated = [file.read_text() for file in files]
+        for file in files:
+            file.write_text(file.read_text() + '# mine\n')
+        mine = [file.read_text() for file in files]
+
+        output = self.ok('setup', '.', '--canvas-id', '1')
+        self.assertEqual([file.read_text() for file in files], mine)
+        self.assertNotIn('replaced', output)
+
+        # a file that is missing is added, without touching the others
+        files[1].unlink()
+        output = self.ok('setup', '.', '--canvas-id', '1')
+        self.assertIn(f'created  {files[1]}', output)
+        self.assertEqual(files[1].read_text(), generated[1])
+        self.assertEqual(files[0].read_text(), mine[0])
+        files[1].write_text(mine[1])
+
+        # the second time, there is nothing to replace
+        for count in (3, 0):
+            output = self.ok('setup', '.', '--canvas-id', '1', '--overwrite')
+            self.assertEqual(output.count('replaced'), count)
+            self.assertEqual([file.read_text() for file in files], generated)
+            self.assertEqual(
+                [file.with_name(file.name + '.bak').read_text()
+                 for file in files], mine)
+        self.assertEqual(
+            self.rows("SELECT id FROM assignments"), [('hw1',), ('quiz1',)])
+
+    def test_setup_does_not_overwrite_custom_paths(self):
+        self.setup_course()
+        config = self.course / CONFIG_NAME
+        config.write_text(config.read_text().replace(
+            'DATA_DIR = "data"', 'DATA_DIR = "private"'))
+        (self.course / 'data').rename(self.course / 'private')
+        before = config.read_text()
+
+        code, output = self.run_cli(
+            'setup', '.', '--canvas-id', '1', '--overwrite')
+
+        self.assertEqual(code, 1)
+        self.assertIn('nothing was changed', output)
+        self.assertEqual(config.read_text(), before)
+        self.assertFalse((self.course / 'data').exists())
 
     def test_setup_problems(self):
         code, output = self.run_cli('setup', 'cpe487')

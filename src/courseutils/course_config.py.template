@@ -39,8 +39,8 @@ from courseutils.policy import (
 CANVAS_ID = __CANVAS_ID__
 
 # Directory for files with students' personal data, so keep it private: do not
-# share or commit it. Gradescope exports are read from here. For an assignment
-# with id hw1:
+# share it, or push it to a repository others can read. Gradescope exports are
+# read from here. For an assignment with id hw1:
 #   data/scores-hw1.csv     "Download Grades" as CSV
 #   data/evaluations-hw1/   "Export Evaluations", unzipped
 # Your own scripts can read other files from it, as cm.grading_path.

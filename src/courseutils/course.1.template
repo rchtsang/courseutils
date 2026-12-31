@@ -124,8 +124,18 @@ The Canvas course id, paths and grading policies.
 It is Python, run by every command.
 Its comments explain each setting.
 .TP
+.I README.md
+The software the course requires, to adapt.
+.TP
+.I .gitignore
+Generated files that git should ignore.
+It does not list
+.IR data ,
+so git includes students' personal data.
+.TP
 .I data/
-Files with students' personal data, so do not share or commit it.
+Files with students' personal data, so do not share it, or push it to
+a repository others can read.
 .TP
 .I data/data.xlsx
 The workbook.

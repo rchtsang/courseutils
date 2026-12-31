@@ -1,0 +1,40 @@
+# __COURSE_NAME__
+
+
+## required software
+
+- `just` command runner
+- `typst` (>= 0.15)
+- `python` (>=3.14)
+- `uv` (>=0.11) for managing python packages
+- a spreadsheet program for the course workbook, e.g. libreoffice or excel
+
+i like to create a mamba environment for managing most of this stuff.
+
+### python packages
+
+- `sqlit` (tui sql db explorer)
+- `canvasapi` (installed with `courseutils`)
+- `openpyxl` (installed with `courseutils`)
+
+### custom stuff
+
+- [`courseutils`](https://github.com/rchtsang/courseutils) (the `course` command: roster, assignments and grades)
+- [`xl2typ`](https://github.com/rchtsang/xl2typ) (excel to typst table)
+- [`typ2svg`](https://github.com/rctsang/typ2svg) (typst to text-based svg)
+- [`src2svg`](https://github.com/rctsang/src2svg) (source code to text-based svg)
+- [`justypdocs`](https://github.com/rctsang/justypdocs) (static site template)
+- [`typtest`](https://github.com/rchtsang/typtest) (printed test formatting)
+
+custom python packages are installed using `uv`, for example:
+```bash
+uv pip install git+https://github.com/rchtsang/xl2typ
+```
+
+custom typst packages can be installed by cloning the repo and running the install script.
+for example:
+```bash
+git clone https://github.com/rctsang/justypdocs.git \
+  && cd justypdocs \
+  && python3 install.py --link
+```

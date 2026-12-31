@@ -25,6 +25,8 @@ course setup cpe487 --canvas-id 12345678
 
 ```
 cpe487/
+├── .gitignore         # generated files; does not list data/
+├── README.md          # software the course requires, to adapt
 ├── course_config.py   # Canvas course ID, paths, policies
 ├── data/              # everything with students' personal data; keep it private
 │   └── data.xlsx      # the workbook, with a sheet for each assignment
@@ -40,6 +42,11 @@ Canvas (always `https://sit.instructure.com`) is only read, not changed:
 - **Students** and observers in those sections are added to `students`:
   - `status` is `enrolled`, or `audit` for observer-only users;
   - if any user lacks an SIS id or email, setup stops and nothing is written.
+
+Running it again on an existing course adds missing files and updates the
+roster; files that exist are kept. With `--overwrite`, `course_config.py`,
+`README.md` and `.gitignore` are replaced with new ones, and the previous ones
+kept as e.g. `README.md.bak`. The workbook is never replaced.
 
 ### Updating the roster
 

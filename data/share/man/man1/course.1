@@ -6,7 +6,7 @@
 .SH NAME
 course \- manage a course's roster, assignments and grades
 .SH SYNOPSIS
-\fBcourse setup\fR \fINAME\fR \fB\-\-canvas\-id\fR \fIN\fR
+\fBcourse setup\fR \fINAME\fR \fB\-\-canvas\-id\fR \fIN\fR [\fB\-\-overwrite\fR]
 .br
 \fBcourse init\fR [\fB\-\-yes\fR]
 .br
@@ -74,16 +74,19 @@ course push
 .I COMMAND
 .B \-\-help
 shows the same as below.
-.SS \fBcourse setup\fR \fINAME\fR \fB\-\-canvas\-id\fR \fIN\fR
-Create a course directory: a config file, and a workbook with the roster.
+.SS \fBcourse setup\fR \fINAME\fR \fB\-\-canvas\-id\fR \fIN\fR [\fB\-\-overwrite\fR]
+Create a course directory: a config file, a README, a .gitignore, and a workbook with the roster.
 .PP
-Sections and students are read from Canvas, which is not changed. Use \fBcourse pull\fR to update them later.
+Sections and students are read from Canvas, which is not changed. Use \fBcourse pull\fR to update them later. In an existing course, files that are missing are added, the others are kept, and the roster is updated.
 .TP
 \fINAME\fR
 Course directory, created if needed.
 .TP
 \fB\-\-canvas\-id\fR \fIN\fR
 The number in the course's Canvas URL.
+.TP
+\fB\-\-overwrite\fR
+Replace an existing config file, README.md and .gitignore with new ones. The previous ones are kept, with .bak added to their names. The workbook is never replaced.
 .SS \fBcourse init\fR [\fB\-\-yes\fR]
 Create the workbook's assignments on Canvas, with weighted groups.
 .PP
@@ -226,8 +229,18 @@ The Canvas course id, paths and grading policies.
 It is Python, run by every command.
 Its comments explain each setting.
 .TP
+.I README.md
+The software the course requires, to adapt.
+.TP
+.I .gitignore
+Generated files that git should ignore.
+It does not list
+.IR data ,
+so git includes students' personal data.
+.TP
 .I data/
-Files with students' personal data, so do not share or commit it.
+Files with students' personal data, so do not share it, or push it to
+a repository others can read.
 .TP
 .I data/data.xlsx
 The workbook.
